@@ -52,6 +52,8 @@ const req = (transcript: string = TRANSCRIPT) =>
 const writes: { reports: Record<string, unknown>[]; meetingUpdate?: Record<string, unknown> } = {
   reports: [],
 };
+let closeCalls = 0;
+let closeFailures = 0;
 
 function wire({
   meeting = MEETING as unknown,
@@ -82,7 +84,14 @@ function wire({
         return b;
       },
       update: (row: Record<string, unknown>) => {
-        if (table === "live_meetings") writes.meetingUpdate = row;
+        if (table === "live_meetings") {
+          writes.meetingUpdate = row;
+          closeCalls += 1;
+          // `closeFailures` of the closing updates answer with an error, the way
+          // supabase-js does: in the result, not by throwing.
+          const failed = closeCalls <= closeFailures;
+          return { eq: async () => ({ error: failed ? { message: "connection reset" } : null }) } as unknown as typeof b;
+        }
         return b;
       },
       single: async () => ({ data: table === "live_meetings" ? meeting : { id: "r1" }, error: null }),
@@ -97,6 +106,8 @@ beforeEach(() => {
   jest.clearAllMocks();
   writes.reports = [];
   writes.meetingUpdate = undefined;
+  closeCalls = 0;
+  closeFailures = 0;
   getUser.mockResolvedValue({ data: { user: { id: "host-1" } } });
   generateMeetingReport.mockResolvedValue({
     summary: "They agreed to wire on Friday.",
@@ -285,10 +296,62 @@ describe("the same press of End, arriving twice", () => {
     expect(writes.reports).toHaveLength(1);
   });
 
+  // What a model failure leaves behind: the route files a blank report so the
+  // meeting can close, then answers 500. The host's retry used to land on that
+  // blank row within two minutes and be told 200, so the page showed an empty
+  // report and no way to ask again.
+  it("does not answer a retry with the blank report a failed model call left behind", async () => {
+    wire({
+      meeting: { ...MEETING, status: "ended" },
+      reports: [{ id: "r-blank", created_at: fresh, analysis: { summary: "", key_points: [], action_items: [] } }],
+    });
+    const res = await POST(req());
+    expect(res.status).toBe(200);
+    expect((await res.json()).repeated).toBeUndefined();
+    expect(generateMeetingReport).toHaveBeenCalledTimes(1);
+  });
+
+  it("does answer with a report left blank on purpose, because its reason is the answer", async () => {
+    wire({
+      meeting: { ...MEETING, status: "ended" },
+      reports: [{ id: "r-quiet", created_at: fresh, analysis: { summary: "", [UNSUMMARISED_KEY]: "silent" } }],
+    });
+    expect(await (await POST(req())).json()).toMatchObject({ reportId: "r-quiet", repeated: true });
+    expect(generateMeetingReport).not.toHaveBeenCalled();
+  });
+
   it("is not a repeat when the meeting was never ended", async () => {
     wire({ reports: [{ id: "r-fresh", created_at: fresh }] });
     await POST(req());
     expect(generateMeetingReport).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("closing the meeting row", () => {
+  // supabase-js reports a failed update in `{ error }`, so this was never read: a
+  // report existed, the meeting stayed "active", and the stale sweep summarised
+  // it again three hours later.
+  it("tries once more when the first attempt fails", async () => {
+    wire();
+    closeFailures = 1;
+    expect((await POST(req())).status).toBe(200);
+    expect(closeCalls).toBe(2);
+  });
+
+  it("does not retry when the first attempt works", async () => {
+    wire();
+    expect((await POST(req())).status).toBe(200);
+    expect(closeCalls).toBe(1);
+  });
+
+  it("says so, and still returns the report, when both attempts fail", async () => {
+    const spy = jest.spyOn(console, "error").mockImplementation(() => {});
+    wire();
+    closeFailures = 2;
+    expect((await POST(req())).status).toBe(200);
+    expect(closeCalls).toBe(2);
+    expect(spy).toHaveBeenCalledWith(expect.stringContaining("meeting not marked ended"), expect.anything(), "connection reset");
+    spy.mockRestore();
   });
 });
 

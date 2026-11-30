@@ -7075,6 +7075,15 @@ export function MeetingRoom({ roomCode }: { roomCode: string }) {
    * the guest upsell screen, which never navigates away, they ran forever.
    */
   const teardownCall = useCallback(() => {
+    // The recording stops when the call does, not when the component is finally
+    // unmounted. `endMeeting` navigates only after the report request returns,
+    // which can take minutes, and until then the recorder kept running over a
+    // call that was over: its row claimed to be live, the report page said "Still
+    // recording", and a host who closed the tab meanwhile left it that way until
+    // the six-hour sweep. First, before the tracks below are stopped, so the
+    // last part is flushed from tracks that are still alive. Safe when nothing is
+    // recording, and safe to repeat: the unmount cleanup calls it again.
+    try { recorderStopRef.current(); } catch { /* already stopped */ }
     clearWaitingTimers();
     // Every way out of a call comes through here — the leave button, the host
     // ending it, being denied — so this is the one place departure has to be

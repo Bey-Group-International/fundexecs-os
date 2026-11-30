@@ -268,6 +268,8 @@ export interface ClipSweepStats {
 }
 
 const MAX_CUTS_PER_PASS = 2;
+/** How long a cut may run before it is called dead. Far longer than one takes. */
+const STUCK_CUT_MS = 30 * 60_000;
 const MAX_PURGES_PER_PASS = 100;
 
 /**
@@ -278,6 +280,22 @@ const MAX_PURGES_PER_PASS = 100;
 export async function runClipSweep(service: Service, now = new Date()): Promise<ClipSweepStats> {
   const db = service as unknown as Db;
   const stats: ClipSweepStats = { cut: 0, failed: 0, purged: 0 };
+
+  try {
+    // A cut that started long ago and never finished, with no attempts left.
+    // The pass below only looks at shares with attempts to spare, so one killed
+    // mid-cut on its last attempt stayed "processing" until the link expired,
+    // and the viewer was told it was being prepared for as long as that was.
+    const stuckBefore = new Date(now.getTime() - STUCK_CUT_MS).toISOString();
+    await db
+      .from("recording_shares")
+      .update({ clip_status: "failed", clip_error: "The clip could not be prepared. Make a new link to try again." })
+      .eq("clip_status", "processing")
+      .gte("clip_attempts", MAX_CLIP_ATTEMPTS)
+      .lt("clip_started_at", stuckBefore);
+  } catch (err) {
+    console.warn("[recording-clip] sweep could not settle stuck clips", err);
+  }
 
   try {
     // Not the last couple of minutes: those are being cut by the request that made them.

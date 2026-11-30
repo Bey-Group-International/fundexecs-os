@@ -38,6 +38,8 @@ import { loadOrgDirectory } from "@/lib/meetings/directory.server";
 import { loadReportRoles } from "@/lib/meetings/report-roles.server";
 import { loadPresentPeople } from "@/lib/meetings/recipients.server";
 import { recordMeetingOnTimelines } from "@/lib/meetings/crm-activity.server";
+import { overlayTranscriptText } from "@/lib/meetings/transcript-tools";
+import { loadOverlay } from "@/lib/meetings/transcript-tools.server";
 import { CORRECTION_KEY } from "@/lib/meetings/report-versions";
 import {
   participantNamesForReport,
@@ -120,7 +122,7 @@ export async function readStoredTranscriptRows(supabase: Client, meetingId: stri
     const rows = await readAllTranscriptRows((from, to) =>
       supabase
         .from("live_meeting_transcripts")
-        .select("speaker, text, ts, confidence, overlapped")
+        .select("id, speaker, text, ts, confidence, overlapped")
         .eq("meeting_id", meetingId)
         .order("ts", { ascending: true })
         .order("id", { ascending: true })
@@ -234,8 +236,8 @@ export type StoredReportOutcome =
    * readable report with a blank one is the thing a regenerate must never do.
    */
   | { kind: "unsummarised"; reason: UnsummarisedReason; written: boolean; transcript: string }
-  /** The model answered with nothing; nothing was written. */
-  | { kind: "empty" }
+  /** The model answered with nothing; nothing was written. `transcript` is the one it was given. */
+  | { kind: "empty"; transcript?: string }
   | { kind: "save_failed"; error: string }
   | {
       kind: "written";
@@ -333,23 +335,32 @@ export async function generateReportFromStoredTranscript(
     if (!gate.ok) return { kind: "refused", status: gate.status, error: gate.error };
   }
 
-  const note = qualityPreamble(quality);
-  const readable = transcriptForModel(transcript);
-  const modelTranscript = note ? `${note}\n${readable}` : readable;
   const correction = input.correction || null;
   const previousAnalysis = (existing?.analysis ?? null) as Record<string, unknown> | null;
 
   // The chat is read here, after every early return, so a meeting that is not
   // going to the model never pays for the read.
-  const [chat, brief, notetaker] = await Promise.all([
+  const [chat, brief, notetaker, overlay] = await Promise.all([
     loadChatForReport(supabase, meeting.id),
     loadMeetingBrief(supabase, meeting.id),
     loadNotetakerForReport(supabase as never, meeting),
+    // Speaker names and line corrections the host has made. Soft: empty when
+    // there are none, or when the tables are not there yet.
+    loadOverlay(supabase as never, meeting.id),
   ]);
+
+  // What the model READS has the host's names and corrections on it; what is
+  // STORED does not. `full_transcript` is the record of what was heard, and the
+  // next regenerate merges against it line by line, so renaming it would leave
+  // nothing for the merge to anchor on.
+  const shownTranscript = overlayTranscriptText(transcript, storedRows, overlay);
+  const note = qualityPreamble(quality);
+  const readable = transcriptForModel(shownTranscript);
+  const modelTranscript = note ? `${note}\n${readable}` : readable;
 
   let analysis = await generateMeetingReport(input.client, input.model, {
     title: meeting.title ?? "Untitled",
-    participants: participantNamesForReport({ host: roles.host, present, transcript }),
+    participants: participantNamesForReport({ host: roles.host, present, transcript: shownTranscript }),
     transcript: applyGlossary(modelTranscript, notetaker.glossary),
     chat,
     brief,
@@ -371,7 +382,7 @@ export async function generateReportFromStoredTranscript(
       : null,
   });
 
-  if (!normalizeNoteText(analysis.summary)) return { kind: "empty" };
+  if (!normalizeNoteText(analysis.summary)) return { kind: "empty", transcript };
 
   // Kept with the version it produced, so the history can say why it exists —
   // and dropped when there was none, so a plain re-read never inherits one.

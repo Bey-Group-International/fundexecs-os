@@ -50,6 +50,7 @@ function query(table: string) {
     in: (c: string, v: unknown[]) => (filters.push((r) => v.includes(r[c])), q),
     lt: (c: string, v: any) => (filters.push((r) => (r[c] ?? 0) < v), q),
     gt: (c: string, v: any) => (filters.push((r) => r[c] > v), q),
+    gte: (c: string, v: any) => (filters.push((r) => (r[c] ?? 0) >= v), q),
     or: () => q,
     order: () => q,
     limit: () => q,
@@ -80,7 +81,7 @@ const service = {
   },
 } as never;
 
-import { buildClip, clipPartPath, partsToRead, purgeClip, runClipSweep } from "./recording-clip.server";
+import { MAX_CLIP_ATTEMPTS, buildClip, clipPartPath, partsToRead, purgeClip, runClipSweep } from "./recording-clip.server";
 
 // ── A recording, as MediaRecorder would leave it: one stream cut into parts ──
 
@@ -244,6 +245,45 @@ describe("purgeClip and the sweep", () => {
     const stats = await runClipSweep(service, NOW);
     expect(stats.cut).toBe(1);
     expect(tables.recording_shares[0].clip_status).toBe("ready");
+  });
+});
+
+describe("a cut that died on its last attempt", () => {
+  // The cut pass only looks at shares with attempts to spare, so one killed
+  // mid-cut on its last attempt stayed "processing" until the link expired, and
+  // the viewer was told it was being prepared the whole time.
+  it("is settled as failed once it has been going far longer than a cut takes", async () => {
+    seed();
+    Object.assign(tables.recording_shares[0], {
+      clip_status: "processing",
+      clip_attempts: MAX_CLIP_ATTEMPTS,
+      clip_started_at: new Date(NOW.getTime() - 40 * 60_000).toISOString(),
+    });
+    await runClipSweep(service, NOW);
+    expect(tables.recording_shares[0].clip_status).toBe("failed");
+    expect(String(tables.recording_shares[0].clip_error)).toMatch(/new link/i);
+  });
+
+  it("leaves a cut that is still plausibly running", async () => {
+    seed();
+    Object.assign(tables.recording_shares[0], {
+      clip_status: "processing",
+      clip_attempts: MAX_CLIP_ATTEMPTS,
+      clip_started_at: new Date(NOW.getTime() - 5 * 60_000).toISOString(),
+    });
+    await runClipSweep(service, NOW);
+    expect(tables.recording_shares[0].clip_status).toBe("processing");
+  });
+
+  it("leaves one that still has attempts to spare to the cut pass", async () => {
+    seed();
+    Object.assign(tables.recording_shares[0], {
+      clip_status: "processing",
+      clip_attempts: 1,
+      clip_started_at: new Date(NOW.getTime() - 40 * 60_000).toISOString(),
+    });
+    await runClipSweep(service, NOW);
+    expect(tables.recording_shares[0].clip_status).not.toBe("failed");
   });
 });
 

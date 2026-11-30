@@ -8,6 +8,7 @@ import {
   isExportFormat,
   momentUrl,
   overlayFrom,
+  overlayTranscriptText,
   quoteFor,
   renameInText,
   resplitTurns,
@@ -210,5 +211,54 @@ describe("who spoke a line, on a shared microphone", () => {
   it("leaves turns alone with nothing assigned", () => {
     const turn = { speaker: "Priya", atMs: 0, uncertain: false, overlapped: false, paragraphs: ["x"], lineIds: ["a"] };
     expect(resplitTurns([turn], new Map())).toEqual([turn]);
+  });
+});
+
+describe("overlayTranscriptText: the report reads the corrected transcript", () => {
+  // The transcript a report is written from is the merged TEXT, not the rows.
+  const text = [
+    "Speaker 1: Thanks for joining. Shall we start?",
+    "Speaker 2: Sure, the fund is at forty million.",
+    "Speaker 2: We close in March.",
+    "Speaker 1: Great.",
+  ].join("\n");
+
+  it("puts a speaker's real name on every line they spoke", () => {
+    const out = overlayTranscriptText(text, ROWS, overlayFrom([{ original: "Speaker 2", display: "Dana Whitfield" }], []));
+    expect(out).toContain("Dana Whitfield: Sure, the fund is at forty million.");
+    expect(out).toContain("Dana Whitfield: We close in March.");
+    expect(out).toContain("Speaker 1: Great.");
+    expect(out).not.toContain("Speaker 2");
+  });
+
+  it("swaps in a corrected line, and leaves the rest", () => {
+    const out = overlayTranscriptText(text, ROWS, overlayFrom([], [{ line_id: "b", text: "Sure, the fund is at forty-four million." }]));
+    expect(out).toContain("Speaker 2: Sure, the fund is at forty-four million.");
+    expect(out).not.toContain("forty million");
+    expect(out).toContain("Speaker 2: We close in March.");
+  });
+
+  it("gives a line to the person the host says spoke it, not the label's owner", () => {
+    const out = overlayTranscriptText(text, ROWS, overlayFrom([], [], [{ line_id: "c", speaker: "Priya" }]));
+    expect(out).toContain("Priya: We close in March.");
+    expect(out).toContain("Speaker 2: Sure, the fund is at forty million.");
+  });
+
+  it("does not rewrite four identical lines because one was corrected", () => {
+    const yes = [row("y1", "Speaker 1", "Yes.", 0), row("y2", "Speaker 1", "Yes.", 3), row("y3", "Speaker 1", "Yes.", 6)];
+    const t = "Speaker 1: Yes.\nSpeaker 1: Yes.\nSpeaker 1: Yes.";
+    // Which "Yes." was fixed cannot be told from the text, so none is touched.
+    expect(overlayTranscriptText(t, yes, overlayFrom([], [{ line_id: "y2", text: "Yes, at par." }]))).toBe(t);
+  });
+
+  it("carries a correction on a line that was marked uncertain", () => {
+    const rows = [{ ...row("u", "Speaker 1", "Forty mill.", 0), confidence: 0.5 }];
+    const t = "Speaker 1 (uncertain): Forty mill.";
+    expect(overlayTranscriptText(t, rows, overlayFrom([], [{ line_id: "u", text: "Forty million." }]))).toBe("Speaker 1 (uncertain): Forty million.");
+  });
+
+  it("is a no-op with no overlay, and for empty text", () => {
+    expect(overlayTranscriptText(text, ROWS, overlayFrom([], []))).toBe(text);
+    expect(overlayTranscriptText("", ROWS, overlayFrom([{ original: "Speaker 2", display: "Dana" }], []))).toBe("");
   });
 });

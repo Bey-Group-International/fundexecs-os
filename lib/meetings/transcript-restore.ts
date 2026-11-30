@@ -18,6 +18,8 @@ import { formatTranscriptLine } from "@/lib/meetings/speaker-attribution";
 
 /** A stored line, as `live_meeting_transcripts` hands it back. */
 export interface StoredLine {
+  /** The row id, when the reader selected it: what a correction or a renamed line is keyed on. */
+  id?: string | null;
   speaker: string | null;
   text: string;
   ts: string;

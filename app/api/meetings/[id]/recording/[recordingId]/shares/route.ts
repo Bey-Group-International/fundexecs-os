@@ -72,13 +72,19 @@ export async function POST(req: NextRequest, { params }: { params: Params }) {
 
   const { data: rec } = await supabase
     .from("live_meeting_recordings")
-    .select("id, deleted_at, mime_type")
+    .select("id, deleted_at, mime_type, expires_at")
     .eq("id", recordingId)
     .eq("meeting_id", id)
     .maybeSingle();
-  const recording = rec as { id: string; deleted_at: string | null; mime_type: string | null } | null;
+  const recording = rec as { id: string; deleted_at: string | null; mime_type: string | null; expires_at?: string | null } | null;
   if (!recording) return NextResponse.json({ error: "Not found" }, { status: 404 });
   if (recording.deleted_at) return NextResponse.json({ error: "This recording has been deleted." }, { status: 410 });
+  // Past its retention and waiting only for the hourly sweep to remove it: a link
+  // made now would be dead before anyone could open it.
+  const retainedUntil = recording.expires_at ? Date.parse(recording.expires_at) : NaN;
+  if (Number.isFinite(retainedUntil) && retainedUntil <= Date.now()) {
+    return NextResponse.json({ error: "This recording has passed its retention period and is being removed." }, { status: 410 });
+  }
   if (!canClip(recording.mime_type)) {
     return NextResponse.json(
       { error: "Clips can only be cut from WebM recordings. This one was recorded in Safari — download it to share a part." },
@@ -109,7 +115,13 @@ export async function POST(req: NextRequest, { params }: { params: Params }) {
       label: cleanLabel(body.label),
       start_ms: window.startMs,
       end_ms: window.endMs,
-      expires_at: new Date(Date.now() + days * 86_400_000).toISOString(),
+      // Never past the recording itself. A 90-day link made on day 80 of a 90-day
+      // retention was shown as valid for 90 days and went dead on day 10, when
+      // the sweep deleted the media it plays from; the share said "ready" until
+      // then. It now ends when the recording does, and the host sees that date.
+      expires_at: new Date(
+        Math.min(Date.now() + days * 86_400_000, Number.isFinite(retainedUntil) ? retainedUntil : Infinity),
+      ).toISOString(),
       allow_download: body.allowDownload === true,
     } as never)
     .select(SHARE_COLUMNS)

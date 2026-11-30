@@ -136,23 +136,37 @@ export async function runRecordingSweep(
 ): Promise<RecordingSweepStats> {
   const stats: RecordingSweepStats = { expired: 0, abandoned: 0, orphaned: 0, objectsDeleted: 0, errors: 0 };
 
-  const { data: expired } = await supabase
+  const { data: expired, error: expiredError } = await supabase
     .from("live_meeting_recordings")
     .select("id, meeting_id")
     .is("deleted_at", null)
     .lte("expires_at", now.toISOString())
     .limit(MAX_PER_SWEEP);
+  // A failed read is an error, not "nothing has expired". `errors` stayed at zero
+  // for a sweep that had deleted nothing because it could not look, so a
+  // retention job that was broken read as one that had nothing to do.
+  if (expiredError) {
+    stats.errors += 1;
+    console.error("[recording-sweep] could not read expired recordings", expiredError.message);
+  }
 
   for (const row of (expired ?? []) as { id: string; meeting_id: string }[]) {
     try {
       stats.objectsDeleted += await removeObjects(supabase, row.meeting_id, row.id);
-      await supabase
+      // Thrown on failure, so the chunk index below is NOT dropped while the row
+      // still says the recording exists: the next pass finds it again, finds no
+      // objects left to remove, and finishes the job. Without the check the index
+      // went and the row stayed, a recording listed as playable whose parts the
+      // player could no longer find.
+      const { error: markError } = await supabase
         .from("live_meeting_recordings")
         .update({ deleted_at: now.toISOString(), size_bytes: 0, chunk_count: 0 })
         .eq("id", row.id);
+      if (markError) throw new Error(markError.message);
       // The index goes with the bytes: chunk rows pointing at objects that no
       // longer exist would have the playback route stream a file of nothing.
-      await supabase.from("live_meeting_recording_chunks").delete().eq("recording_id", row.id);
+      const { error: indexError } = await supabase.from("live_meeting_recording_chunks").delete().eq("recording_id", row.id);
+      if (indexError) throw new Error(indexError.message);
       stats.expired += 1;
     } catch (err) {
       stats.errors += 1;
@@ -161,12 +175,16 @@ export async function runRecordingSweep(
   }
 
   const cutoff = new Date(now.getTime() - ABANDON_AFTER_MS).toISOString();
-  const { data: stale } = await supabase
+  const { data: stale, error: staleError } = await supabase
     .from("live_meeting_recordings")
     .select("id, started_at")
     .eq("status", "recording")
     .lte("started_at", cutoff)
     .limit(MAX_PER_SWEEP);
+  if (staleError) {
+    stats.errors += 1;
+    console.error("[recording-sweep] could not read unfinished recordings", staleError.message);
+  }
 
   for (const row of (stale ?? []) as { id: string; started_at: string }[]) {
     try {
@@ -188,7 +206,7 @@ export async function runRecordingSweep(
       // carrying offsets; only the reader was missing.
       const seconds = Math.round(timelineDuration(buildTimeline(parts)) / 1000);
 
-      await supabase
+      const { error: closeError } = await supabase
         .from("live_meeting_recordings")
         .update({
           // `complete` rather than `failed` when there are parts: what was
@@ -201,6 +219,7 @@ export async function runRecordingSweep(
           chunk_count: parts.length,
         })
         .eq("id", row.id);
+      if (closeError) throw new Error(closeError.message);
       stats.abandoned += 1;
     } catch (err) {
       stats.errors += 1;

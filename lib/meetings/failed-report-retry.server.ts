@@ -74,6 +74,22 @@ function defaultClient(): Anthropic | null {
 }
 
 /**
+ * The candidates, starting from a different one each pass.
+ *
+ * The list is newest-first and a pass retries `MAX_RETRIES_PER_PASS` of them, so
+ * a newest report that fails every time was retried first every hour for the whole
+ * week-long window, and nothing behind it was ever tried. There is no attempt
+ * count to order by and nowhere to keep one, so fairness comes from the clock: the
+ * start moves one place each hour, which is how often this runs, and every
+ * candidate gets its turn within as many passes as there are candidates.
+ */
+export function rotateCandidates<T>(candidates: readonly T[], nowMs: number, passMs: number = 3_600_000): T[] {
+  if (candidates.length < 2) return [...candidates];
+  const start = Math.floor(nowMs / passMs) % candidates.length;
+  return [...candidates.slice(start), ...candidates.slice(0, start)];
+}
+
+/**
  * Retry the blank reports of ended meetings. Never throws.
  *
  * With no API key there is nothing to retry with, so the pass reads nothing
@@ -112,7 +128,7 @@ export async function runFailedReportRetry(
   }
 
   let calls = 0;
-  for (const [meetingId, reportId] of blank) {
+  for (const [meetingId, reportId] of rotateCandidates([...blank.entries()], now.getTime())) {
     try {
       // Only when that blank row is still the newest: a retry, a regenerate
       // or a correction since then has already answered it.

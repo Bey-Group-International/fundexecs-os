@@ -144,6 +144,12 @@ interface RecordingRun {
    * and the one `ended_at` has to be written on. See `finalize`.
    */
   readonly serverStartedAt: number | null;
+  /**
+   * The container the browser actually chose, once it has. Written again when the
+   * row is closed, because the update at the start is best effort and a failure
+   * there left a Safari mp4 filed as the default webm for good.
+   */
+  mimeType: string | null;
   bytes: number;
   count: number;
   /**
@@ -395,8 +401,8 @@ export function useRecording(input: UseRecordingInput): UseRecordingResult {
     const endedAt = run.serverStartedAt === null
       ? stoppedAt
       : run.serverStartedAt + Math.max(0, stoppedAt - run.startedAt);
-    try {
-      await supabase
+    const close = () =>
+      supabase
         .from("live_meeting_recordings")
         .update({
           status,
@@ -404,8 +410,18 @@ export function useRecording(input: UseRecordingInput): UseRecordingResult {
           duration_seconds: seconds,
           size_bytes: run.bytes,
           chunk_count: run.count,
+          ...(run.mimeType ? { mime_type: run.mimeType } : {}),
         })
         .eq("id", run.id);
+    // supabase-js answers a failed update with `{ error }` and does not throw, so
+    // the try/catch that used to be all there was could only catch a network
+    // exception. A close that failed left the row claiming to be live until the
+    // sweep found it six hours later, with no size, length or end. One retry for
+    // the usual transient failure; after that it is at least said aloud.
+    try {
+      let { error: closeError } = await close();
+      if (closeError) ({ error: closeError } = await close());
+      if (closeError) console.warn("[recording] could not close the recording row", closeError.message);
     } catch (err) {
       console.warn("[recording] could not close the recording row", err);
     }
@@ -430,10 +446,20 @@ export function useRecording(input: UseRecordingInput): UseRecordingResult {
     let started: RecordingRun | null = null;
 
     try {
+      // Who pressed Record, as the migration's own comment says the consent
+      // question needs: "who recorded this" answered with null helps nobody. Only
+      // the name was ever written. From the local session, so there is no network
+      // call on the path to the first part; if it cannot be read the recording
+      // still starts, with the name alone as before.
+      let startedBy: string | null = null;
+      try {
+        startedBy = (await supabase.auth.getSession()).data.session?.user?.id ?? null;
+      } catch { /* the name is still stored */ }
       const { data, error: rowError } = await supabase
         .from("live_meeting_recordings")
         .insert({
           meeting_id: meetingId,
+          started_by: startedBy,
           started_by_name: hostName,
           // mime_type is corrected below once the browser has chosen; the column
           // is NOT NULL and the row has to exist before the first part lands.
@@ -450,6 +476,7 @@ export function useRecording(input: UseRecordingInput): UseRecordingResult {
         id: row.id,
         startedAt: Date.now(),
         serverStartedAt: Number.isFinite(stamped) ? stamped : null,
+        mimeType: null,
         bytes: 0,
         count: 0,
         endMs: 0,
@@ -507,13 +534,20 @@ export function useRecording(input: UseRecordingInput): UseRecordingResult {
       sourceRef.current = source;
 
       if (source.mimeType) {
+        run.mimeType = source.mimeType;
         // Best effort: the parts carry the real container in their extension
         // either way, and a failed update must not stop a recording that is
-        // already running.
-        void supabase
-          .from("live_meeting_recordings")
-          .update({ mime_type: source.mimeType })
-          .eq("id", run.id);
+        // already running. It is written again when the row is closed, so a
+        // failure here no longer leaves the wrong container on the row for good.
+        void Promise.resolve(
+          supabase
+            .from("live_meeting_recordings")
+            .update({ mime_type: source.mimeType })
+            .eq("id", run.id),
+        ).then(
+          (res) => { if (res?.error) console.warn("[recording] could not record the container", res.error.message); },
+          () => { /* said again at close */ },
+        );
       }
 
       setElapsed(0);

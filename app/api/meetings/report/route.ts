@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { logId } from "@/lib/log-safe";
 import { createServerClient } from "@/lib/supabase/server";
 import Anthropic from "@anthropic-ai/sdk";
 import { anthropicClient, LONG_RUN_TIMEOUT_MS } from "@/lib/anthropic-client";
@@ -21,6 +22,7 @@ import { loadReportRoles } from "@/lib/meetings/report-roles.server";
 import { loadPresentPeople } from "@/lib/meetings/recipients.server";
 import {
   isFreshReport,
+  reportIsSettled,
   participantNamesForReport,
   unsummarisedReasonFor,
   type UnsummarisedReason,
@@ -83,7 +85,7 @@ async function endWithoutAnalysis(
   if (reason) {
     await writeUnsummarisedReport(supabase, { meetingId, transcript, reason });
   } else {
-    await supabase.from("live_meeting_reports").insert({
+    const { error: blankError } = await supabase.from("live_meeting_reports").insert({
       meeting_id: meetingId,
       summary: "",
       key_points: [] as import("@/lib/supabase/database.types").Json,
@@ -91,6 +93,13 @@ async function endWithoutAnalysis(
       full_transcript: transcript,
       analysis: { ...EMPTY_REPORT } as import("@/lib/supabase/database.types").Json,
     });
+    // supabase-js answers with `{ error }` rather than throwing, so an insert
+    // that failed used to be indistinguishable from one that worked. This blank
+    // row is what the retry sweep looks for, and it also carries the transcript;
+    // without it the failed report has nothing to be found by.
+    if (blankError) {
+      console.error("[/api/meetings/report] could not file the blank report", { meetingId: logId(meetingId) }, blankError.message);
+    }
   }
   const endedAt = new Date().toISOString();
   await closeMeeting(supabase, { meeting, endedAt, firstJoinedAt });
@@ -164,7 +173,7 @@ export async function POST(req: Request) {
           (res) => (res.data as Array<{ id: string; created_at: string; analysis: unknown }> | null)?.[0] ?? null,
           () => null,
         );
-      if (latest && isFreshReport(latest.created_at)) {
+      if (latest && isFreshReport(latest.created_at) && reportIsSettled(latest.analysis)) {
         return NextResponse.json({
           reportId: latest.id,
           analysis: latest.analysis ?? { ...EMPTY_REPORT },
@@ -430,7 +439,7 @@ export async function POST(req: Request) {
     // through on the "Generating report…" screen after the model had already
     // answered. Now they overlap and the wait is the slowest of them.
     const actionItems = normalizeNoteList(analysis.action_items);
-    const [, , tasks] = await Promise.all([
+    const closeMeetingRow = () =>
       supabase
         .from("live_meetings")
         // started_at only when the room never recorded one, and only when
@@ -440,7 +449,9 @@ export async function POST(req: Request) {
           ended_at: endedAt,
           ...(!meeting.started_at && startedAt ? { started_at: startedAt } : {}),
         })
-        .eq("id", body.meetingId),
+        .eq("id", body.meetingId);
+    const [closeResult, , tasks] = await Promise.all([
+      closeMeetingRow(),
 
       persistInstitutionalMeetingRecord(supabase, {
         meeting,
@@ -488,6 +499,18 @@ export async function POST(req: Request) {
         },
       }),
     ]);
+
+    // The result was never read, and supabase-js reports a failed update through
+    // `{ error }` rather than by throwing. A meeting whose report exists but whose
+    // row stayed "active" is picked up by the stale sweep three hours later and
+    // summarised AGAIN: a second report, a second set of action items. One retry
+    // closes the usual transient case; a second failure is at least said aloud.
+    if (closeResult.error) {
+      const retried = await closeMeetingRow();
+      if (retried.error) {
+        console.error("[/api/meetings/report] meeting not marked ended", { meetingId: logId(body.meetingId) }, retried.error.message);
+      }
+    }
 
     return NextResponse.json({ reportId: report.id, analysis, tasks });
   } catch (err) {
