@@ -171,6 +171,7 @@ describe("validating what arrives", () => {
     expect(isMainToWorker({ kind: "start-track", track: stream, width: 640, height: 480, effect })).toBe(true);
     expect(isMainToWorker({ kind: "effect", effect, image: null })).toBe(true);
     expect(isMainToWorker({ kind: "pause", paused: true })).toBe(true);
+    expect(isMainToWorker({ kind: "lite", on: true })).toBe(true);
     expect(isMainToWorker({ kind: "stop" })).toBe(true);
   });
 
@@ -215,6 +216,12 @@ describe("validating what arrives", () => {
   it("accepts an effect with no image and rejects a nonsense one", () => {
     expect(isMainToWorker({ kind: "effect", effect, image: null })).toBe(true);
     expect(isMainToWorker({ kind: "effect", effect, image: "a-picture" })).toBe(false);
+  });
+
+  it("rejects a simplified-effect message that does not say which way", () => {
+    expect(isMainToWorker({ kind: "lite" })).toBe(false);
+    expect(isMainToWorker({ kind: "lite", on: "yes" })).toBe(false);
+    expect(isMainToWorker({ kind: "lite", on: 1 })).toBe(false);
   });
 
   it("rejects a pause that does not say which way", () => {

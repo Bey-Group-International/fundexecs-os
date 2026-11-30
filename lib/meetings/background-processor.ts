@@ -36,10 +36,12 @@
 
 import { attachHiddenVideo, detachHiddenVideo } from "./hidden-video";
 import {
-  countsAsSlowFrame,
+  Cadence,
+  frameIntervalMs,
   NO_BACKGROUND,
   needsSegmentation,
   OUTPUT_FPS,
+  SEGMENTER_WARMUP_MS,
   shouldDrawFrame,
   type BackgroundEffect,
 } from "@/lib/meetings/backgrounds";
@@ -98,6 +100,41 @@ function releaseSegmenter(): void {
     segmenterPromise = null;
     void pending.then((s) => { try { s?.close(); } catch { /* already closed */ } });
   }, SEGMENTER_IDLE_MS);
+}
+
+/**
+ * How long a preloaded segmenter is kept for somebody to use.
+ *
+ * Long enough for the green room, where a member who has chosen a background
+ * before opens the room and then decides whether to join; short enough that
+ * somebody who never turns the effect on does not hold a GPU context and a WASM
+ * heap for the length of the page.
+ */
+const PRELOAD_KEEP_MS = 120_000;
+
+/**
+ * Begin fetching and building the segmenter before anything needs it.
+ *
+ * The first frame of an effect used to wait on twelve megabytes and a model
+ * compile, and until then the room went out of focus: the whole frame, the
+ * person's face included. For a member whose remembered background is applied the
+ * moment they join, that was the first thing everybody on the call saw of them,
+ * every call. Called when the green room opens with such a background and when
+ * the picker opens, so by the time the effect is wanted it is already built.
+ *
+ * Idempotent and cheap to call twice: it shares the one load, and holds the
+ * segmenter only for `PRELOAD_KEEP_MS` unless a processor takes it over first.
+ * Never throws; a failed load is just the same failure the effect would have had.
+ */
+export function preloadSegmenter(): void {
+  holdSegmenter();
+  void loadSegmenter().then(
+    (segmenter) => {
+      if (!segmenter) { releaseSegmenter(); return; }
+      setTimeout(releaseSegmenter, PRELOAD_KEEP_MS);
+    },
+    () => releaseSegmenter(),
+  );
 }
 
 /**
@@ -196,7 +233,14 @@ export class BackgroundProcessor {
   private segmenter: Segmenter | null = null;
   private running = false;
   private raf = 0;
-  private slowFrames = 0;
+  /** The pending timer when the tab is hidden and animation frames have stopped. */
+  private timer: ReturnType<typeof setTimeout> | null = null;
+  /** How often a frame is segmented, and when that changes. */
+  private readonly cadence = new Cadence();
+  /** The slow run last reported, so the room hears of a change and not of every frame. */
+  private reportedRun = 0;
+  /** The simplified effect: no segmentation, the room drawn out of focus. */
+  private lite = false;
   /** When the first segmented frame ran; the slow run only counts after the warm-up. */
   private segmentingSince: number | null = null;
   private lastTimestamp = -1;
@@ -313,6 +357,19 @@ export class BackgroundProcessor {
   }
 
   /**
+   * The simplified effect, on or off.
+   *
+   * With it on, nothing is segmented and the whole frame is drawn out of focus,
+   * the same picture the effect shows while the runtime is still arriving. It is
+   * private, because the room is out of focus either way, and cheap enough for
+   * any machine, which is the point: the alternative the room used to have for a
+   * machine that could not keep up was to show the room as it is.
+   */
+  setLite(on: boolean): void {
+    this.lite = on;
+  }
+
+  /**
    * Decode an uploaded background.
    *
    * `createImageBitmap` rather than an `<img>`: it is the one decode path that
@@ -341,10 +398,11 @@ export class BackgroundProcessor {
   private start(): void {
     if (this.running || this.sourceEnded) return;
     this.running = true;
-    this.slowFrames = 0;
+    this.reportedRun = 0;
     // A restart warms up again: a paused loop's GPU state is cold and its
     // first frames back are the slow ones.
     this.segmentingSince = null;
+    if (typeof document !== "undefined") document.addEventListener("visibilitychange", this.onVisibility);
 
     // Draw from this moment, not from whenever the segmenter finishes loading.
     // The canvas is captured as a track the instant an effect is chosen, and on
@@ -355,7 +413,7 @@ export class BackgroundProcessor {
     //
     // Until the segmenter arrives the loop paints the plain camera, which is
     // both honest and the thing they were already looking at.
-    this.raf = requestAnimationFrame(this.tick);
+    this.schedule();
 
     void (async () => {
       if (this.segmenter) return;
@@ -373,12 +431,49 @@ export class BackgroundProcessor {
     // Dropped so a resumed effect starts from the live mask rather than blending
     // out of wherever the person was standing when it paused.
     this.compositor.reset();
-    if (this.raf) cancelAnimationFrame(this.raf);
-    this.raf = 0;
-    this.slowFrames = 0;
+    this.cancelScheduled();
+    this.reportedRun = 0;
+    if (typeof document !== "undefined") document.removeEventListener("visibilitychange", this.onVisibility);
   }
 
+  /**
+   * Arrange the next tick, by whichever clock is still running.
+   *
+   * `requestAnimationFrame` stops entirely in a tab that is not showing, so a
+   * loop driven only by it stopped compositing the moment the member looked at
+   * another tab, and everybody else saw their video freeze for as long as they
+   * were away. A timer is throttled by the browser too, to about once a second,
+   * but a slow picture is a person; a frozen one is a person who has left. In a
+   * visible tab the animation frame is still what keeps the loop synced to
+   * compositing.
+   */
+  private schedule(): void {
+    if (typeof document !== "undefined" && document.hidden) {
+      this.timer = setTimeout(this.tick, frameIntervalMs(OUTPUT_FPS));
+    } else {
+      this.raf = requestAnimationFrame(this.tick);
+    }
+  }
+
+  private cancelScheduled(): void {
+    if (this.raf) cancelAnimationFrame(this.raf);
+    this.raf = 0;
+    if (this.timer) clearTimeout(this.timer);
+    this.timer = null;
+  }
+
+  /** The tab was hidden or shown: hand the loop to the clock that is running now. */
+  private onVisibility = (): void => {
+    if (!this.running) return;
+    this.cancelScheduled();
+    this.schedule();
+  };
+
   private tick = (): void => {
+    // This tick is the one that was scheduled, by whichever clock; clear both so
+    // `cancelScheduled` never cancels something that has already run.
+    this.raf = 0;
+    this.timer = null;
     if (!this.running) return;
     const started = performance.now();
 
@@ -389,36 +484,44 @@ export class BackgroundProcessor {
     // animation frame is still what keeps the loop synced to compositing and
     // stopped while the tab is hidden.
     if (!shouldDrawFrame(this.lastDrawnAt, started, OUTPUT_FPS)) {
-      this.raf = requestAnimationFrame(this.tick);
+      this.schedule();
       return;
     }
     this.lastDrawnAt = started;
 
+    let segmented = false;
     try {
-      this.drawFrame(started);
+      segmented = this.drawFrame(started);
     } catch (err) {
       console.warn("[backgrounds] frame failed", err);
     }
     const cost = performance.now() - started;
 
+    // Only a SEGMENTED frame is evidence about this machine: one drawn over the
+    // last mask, or drawn with no model at all, costs little whatever it is like.
     // Counted as a run rather than an average: one long frame is a garbage
     // collection pause, and a machine that is genuinely too slow produces them
-    // continuously. backgrounds.ts owns how long a run has to be, and how long
-    // the segmenter gets to warm up before a frame is evidence at all.
-    if (countsAsSlowFrame({ costMs: cost, segmentingSinceMs: this.segmentingSince, nowMs: started })) {
-      this.slowFrames += 1;
-      this.callbacks.onSlowFrames(this.slowFrames);
-    } else if (this.slowFrames !== 0) {
-      this.slowFrames = 0;
-      this.callbacks.onSlowFrames(0);
+    // continuously. backgrounds.ts owns how long a run has to be, how long the
+    // segmenter gets to warm up before a frame is evidence at all, and what to do
+    // about a slow one before the room is told: segment less often first, so the
+    // room hears of it only when there is nothing left to give up but the effect.
+    if (segmented) {
+      const warm = this.segmentingSince !== null && started - this.segmentingSince >= SEGMENTER_WARMUP_MS;
+      this.cadence.observe(cost, started, warm);
+      const run = this.cadence.floorSlowRun;
+      if (run !== this.reportedRun) {
+        this.reportedRun = run;
+        this.callbacks.onSlowFrames(run);
+      }
     }
 
-    if (this.running) this.raf = requestAnimationFrame(this.tick);
+    if (this.running) this.schedule();
   };
 
-  private drawFrame(now: number): void {
+  /** Draw one frame. True when it went through the segmenter, which is what a slow run is counted from. */
+  private drawFrame(now: number): boolean {
     const { video, compositor } = this;
-    if (video.readyState < 2) return;
+    if (video.readyState < 2) return false;
 
     const frame: CompositorFrame = {
       source: video,
@@ -429,7 +532,13 @@ export class BackgroundProcessor {
     // Still waiting on the segmenter. Show the real camera rather than nothing —
     // the effect takes over the moment it can, and an unprocessed frame is a far
     // better thing to be sending than a black one.
-    if (!this.segmenter) { compositor.passThrough(frame); return; }
+    if (!this.segmenter || this.lite) { compositor.passThrough(frame); return false; }
+
+    // A frame between two segmentations is drawn over the last mask: the person
+    // still moves at the full frame rate and only the edge trails. No mask yet,
+    // or one measured at another size, falls through to segment.
+    if (!this.cadence.shouldSegment() && compositor.recompose(frame)) return false;
+
     if (this.segmentingSince === null) this.segmentingSince = now;
 
     // MediaPipe rejects a timestamp that does not advance, which happens when
@@ -448,6 +557,7 @@ export class BackgroundProcessor {
         result.confidenceMasks?.forEach((m) => { try { m.close(); } catch { /* already closed */ } });
       }
     });
+    return true;
   }
 
   /**

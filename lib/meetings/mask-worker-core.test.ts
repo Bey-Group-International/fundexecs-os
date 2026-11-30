@@ -16,7 +16,7 @@ import {
   type IncomingFrame,
 } from "./mask-worker-core";
 import type { MaskSample, Surface2D } from "./mask-compositor";
-import { FRAME_BUDGET_MS, OUTPUT_FPS, SEGMENTER_WARMUP_MS, SLOW_FRAME_RUN, frameIntervalMs } from "./backgrounds";
+import { CADENCE_STEP_DOWN_RUN, FRAME_BUDGET_MS, OUTPUT_FPS, SEGMENTER_WARMUP_MS, SLOW_FRAME_RUN, frameIntervalMs } from "./backgrounds";
 import type { TimingReport } from "./mask-worker-protocol";
 
 /**
@@ -67,6 +67,8 @@ interface Harness {
   feed: (over?: Partial<IncomingFrame>) => boolean;
   /** Flip to make the next readback return nothing. */
   control: {
+    /** Whether the compositor has a mask from an earlier frame to draw over. */
+    hasMask: boolean;
     callbackRuns: boolean;
     sample: MaskSample | null;
     deliverAccepts: boolean;
@@ -90,6 +92,7 @@ function harness(over: Partial<FrameLoopDeps<"mask", Out>> = {}): Harness {
   const announced: number[] = [];
   const slow: number[] = [];
   const control: Harness["control"] = {
+    hasMask: true,
     callbackRuns: true,
     sample: { kind: "confidence", data: new Float32Array(4), width: 2, height: 2 },
     deliverAccepts: true,
@@ -112,6 +115,7 @@ function harness(over: Partial<FrameLoopDeps<"mask", Out>> = {}): Harness {
         calls.push("compose");
         if (control.composeThrows) throw new Error("compose blew up");
       },
+      recompose: () => { calls.push("recompose"); return control.hasMask; },
       passThrough: () => { calls.push("passThrough"); },
     },
     segmenter: {
@@ -515,6 +519,7 @@ describe("the slow frames it reports", () => {
   /** Readings per frame on the masked path, so a test can price one. */
   const READINGS = 5;
   const overBudget = Math.ceil((FRAME_BUDGET_MS + 1) / READINGS);
+  const segments = (h: Harness) => h.calls.filter((c) => c.startsWith("segment:")).length;
 
   /**
    * A loop whose segmenter has been running past its warm-up. One frame
@@ -528,16 +533,48 @@ describe("the slow frames it reports", () => {
     return h;
   };
 
+  /** A slow machine, fed until the room is first told: the cadence is at its slowest. */
+  const atFloor = () => {
+    const h = warm();
+    h.control.tick = overBudget;
+    let ts = 1;
+    while (h.slow.length === 0 && ts < 2000) h.feed({ timestamp: ts++ });
+    return { h, ts };
+  };
+
+  /** Feed until `n` more frames have gone through the segmenter. */
+  const feedSegmented = (h: Harness, n: number, from: number) => {
+    const target = segments(h) + n;
+    let ts = from;
+    while (segments(h) < target && ts < from + 2000) h.feed({ timestamp: ts++ });
+    return ts;
+  };
+
   it("says nothing while frames are inside the budget", () => {
     const h = warm();
     for (let i = 1; i < 6; i++) h.feed({ timestamp: i });
     expect(h.slow).toEqual([]);
   });
 
-  it("counts a run of over-budget frames", () => {
+  // A slow machine used to have one answer, which was to give the effect up. It
+  // now segments less often first, and the room hears of it only when there is
+  // nothing left to give up but the effect.
+  it("answers slowness by segmenting less often, and does not tell the room yet", () => {
     const h = warm();
     h.control.tick = overBudget;
-    for (let i = 1; i < 4; i++) h.feed({ timestamp: i });
+    for (let i = 1; i <= CADENCE_STEP_DOWN_RUN; i++) h.feed({ timestamp: i });
+    expect(h.slow).toEqual([]);
+    const before = h.calls.length;
+    for (let i = 20; i < 30; i++) h.feed({ timestamp: i });
+    const after = h.calls.slice(before);
+    expect(after).toContain("recompose");
+    expect(after.filter((c) => c.startsWith("segment:")).length).toBeLessThan(10);
+  });
+
+  it("counts a run of over-budget frames once it is at its slowest cadence", () => {
+    const { h, ts } = atFloor();
+    expect(h.slow).toEqual([1]);
+    feedSegmented(h, 2, ts);
     expect(h.slow).toEqual([1, 2, 3]);
   });
 
@@ -550,30 +587,24 @@ describe("the slow frames it reports", () => {
     h.control.tick = overBudget;
     for (let i = 0; i < SLOW_FRAME_RUN; i++) h.feed({ timestamp: i });
     expect(h.slow).toEqual([]);
-    // Past the warm-up the same frames are the machine's verdict.
-    h.control.clock += SEGMENTER_WARMUP_MS;
-    h.feed({ timestamp: SLOW_FRAME_RUN });
-    expect(h.slow).toEqual([1]);
+    // Nothing stepped down either: every one of those frames was still segmented.
+    expect(segments(h)).toBe(SLOW_FRAME_RUN);
   });
 
   it("warms up again when a fresh segmenter is attached", () => {
-    const h = warm();
-    h.control.tick = overBudget;
-    h.feed({ timestamp: 1 });
+    const { h, ts } = atFloor();
     expect(h.slow).toEqual([1]);
     h.loop.setSegmenter(h.deps.segmenter);
-    h.feed({ timestamp: 2 });
-    h.feed({ timestamp: 3 });
-    expect(h.slow).toEqual([1]);
+    const before = h.slow.length;
+    for (let i = 0; i < 40; i++) h.feed({ timestamp: ts + i });
+    // New segmenter, new warm-up, and the cadence starts over at every frame.
+    expect(h.slow.length).toBe(before);
   });
 
   it("goes back to zero when a frame comes in under budget, once", () => {
-    const h = warm();
-    h.control.tick = overBudget;
-    h.feed({ timestamp: 1 });
+    const { h, ts } = atFloor();
     h.control.tick = 1;
-    h.feed({ timestamp: 2 });
-    h.feed({ timestamp: 3 });
+    feedSegmented(h, 3, ts);
     // The zero is reported once, not on every good frame after it: the room
     // reads this to decide whether to suspend the effect, and a stream of
     // zeroes is a message per frame saying nothing changed.
@@ -583,10 +614,9 @@ describe("the slow frames it reports", () => {
   /** The threshold the room acts on lives in `backgrounds.ts`; this only has to
    *  reach it, which a run of over-budget frames must. */
   it("reaches the run the room suspends on", () => {
-    const h = warm();
-    h.control.tick = overBudget;
-    for (let i = 1; i <= SLOW_FRAME_RUN; i++) h.feed({ timestamp: i });
-    expect(h.slow[h.slow.length - 1]).toBe(SLOW_FRAME_RUN);
+    const { h, ts } = atFloor();
+    feedSegmented(h, SLOW_FRAME_RUN, ts);
+    expect(h.slow[h.slow.length - 1]).toBeGreaterThanOrEqual(SLOW_FRAME_RUN);
   });
 
   /** A frame the sink refused never cost the machine the rest of the chain, and
@@ -597,16 +627,100 @@ describe("the slow frames it reports", () => {
   it("does not count a frame that lands exactly on the budget", () => {
     const h = warm();
     h.control.tick = FRAME_BUDGET_MS / READINGS;
-    for (let i = 1; i < 4; i++) h.feed({ timestamp: i });
+    for (let i = 1; i < 60; i++) h.feed({ timestamp: i });
     expect(h.slow).toEqual([]);
+    expect(h.calls).not.toContain("recompose");
   });
 
   it("does not count a frame the sink refused", () => {
     const h = warm();
     h.control.tick = overBudget;
     h.control.deliverAccepts = false;
-    for (let i = 1; i < 4; i++) h.feed({ timestamp: i });
+    for (let i = 1; i < 200; i++) h.feed({ timestamp: i });
     expect(h.slow).toEqual([]);
+  });
+});
+
+describe("drawing between segmentations", () => {
+  const overBudget = Math.ceil((FRAME_BUDGET_MS + 1) / 5);
+  const slowMachine = () => {
+    const h = harness();
+    h.feed({ timestamp: 0 });
+    h.control.clock += SEGMENTER_WARMUP_MS;
+    h.control.tick = overBudget;
+    for (let i = 1; i <= CADENCE_STEP_DOWN_RUN + 1; i++) h.feed({ timestamp: i });
+    return h;
+  };
+
+  it("segments every frame on a machine that keeps up, and never re-composites", () => {
+    const h = harness();
+    for (let i = 0; i < 30; i++) h.feed({ timestamp: i });
+    expect(h.calls.filter((c) => c.startsWith("segment:"))).toHaveLength(30);
+    expect(h.calls).not.toContain("recompose");
+  });
+
+  it("still delivers a frame for every one it draws, and closes the camera's", () => {
+    const h = slowMachine();
+    const { frame, state } = ((): ReturnType<typeof incoming> => incoming({ timestamp: 99 }))();
+    const delivered = h.announced.length;
+    h.control.clock += FRAME_MS;
+    h.loop.handle(frame);
+    h.control.clock += FRAME_MS;
+    const next = incoming({ timestamp: 100 });
+    h.loop.handle(next.frame);
+    expect(h.announced.length).toBe(delivered + 2);
+    expect(state.closes).toBe(1);
+    expect(next.state.closes).toBe(1);
+  });
+
+  it("segments after all when there is no earlier mask to draw over", () => {
+    const h = slowMachine();
+    h.control.hasMask = false;
+    const before = h.calls.length;
+    for (let i = 50; i < 60; i++) h.feed({ timestamp: i });
+    const after = h.calls.slice(before);
+    // Every frame that recompose refused was segmented instead, so none was left unmasked.
+    expect(after.filter((c) => c === "recompose").length).toBeGreaterThan(0);
+    expect(after.filter((c) => c.startsWith("segment:")).length).toBe(after.filter((c) => c === "deliver").length);
+  });
+
+  it("does not time a re-composited frame as if it were a segmentation", () => {
+    const h = slowMachine();
+    const slowBefore = h.slow.length;
+    h.control.tick = 40; // a very slow frame, if it were timed
+    h.control.hasMask = true;
+    // Whatever is drawn without segmenting says nothing about segmentation.
+    for (let i = 70; i < 73; i++) h.feed({ timestamp: i });
+    expect(h.slow.length).toBe(slowBefore);
+  });
+});
+
+describe("the simplified effect", () => {
+  it("draws the room out of focus and runs no segmentation, until lifted", () => {
+    const h = harness();
+    h.loop.setLite(true);
+    for (let i = 0; i < 5; i++) h.feed({ timestamp: i });
+    expect(h.calls.filter((c) => c.startsWith("segment:"))).toHaveLength(0);
+    expect(h.calls.filter((c) => c === "passThrough")).toHaveLength(5);
+    h.loop.setLite(false);
+    h.calls.length = 0;
+    h.feed({ timestamp: 5 });
+    expect(h.calls.some((c) => c.startsWith("segment:"))).toBe(true);
+  });
+
+  it("closes every camera frame while simplified, as on every other path", () => {
+    const h = harness();
+    h.loop.setLite(true);
+    const { frame, state } = incoming();
+    h.loop.handle(frame);
+    expect(state.closes).toBe(1);
+  });
+
+  it("keeps the segmenter, so lifting it needs no reload", () => {
+    const h = harness();
+    h.loop.setLite(true);
+    h.loop.setLite(false);
+    expect(h.deps.segmenter).not.toBeNull();
   });
 });
 

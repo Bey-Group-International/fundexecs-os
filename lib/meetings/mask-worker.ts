@@ -133,6 +133,12 @@ interface Session {
 }
 
 let session: Session | null = null;
+/**
+ * The simplified effect, as last asked for. Module-level rather than on the
+ * session so that a request that arrives before the session exists, or one that
+ * outlives a restart onto a new camera, is not lost.
+ */
+let lite = false;
 let segmenter: Segmenter | null = null;
 let segmenterLoading: Promise<Segmenter | null> | null = null;
 /** Travels with the cached segmenter, not with a session's loop. */
@@ -345,6 +351,8 @@ async function start(
   // starts below.
   let active: Session;
   const loop = buildLoop(compositor, () => session, () => active);
+  // A request made before this session existed, or carried over a restart.
+  loop.setLite(lite);
   active = {
     compositor,
     loop,
@@ -415,6 +423,10 @@ scope.onmessage = (event: MessageEvent) => {
       return;
     case "pause":
       if (session) session.paused = message.paused;
+      return;
+    case "lite":
+      lite = message.on;
+      session?.loop.setLite(lite);
       return;
     case "stop":
       // Ends the WORKER, so unlike `teardown` it clears what outlives a

@@ -186,6 +186,15 @@ export class MaskCompositor {
   private readonly veilBlur: Drawable;
 
   private maskImage: ImageData | null = null;
+  /**
+   * Whether `feathered` holds a finished mask for the current frame size.
+   *
+   * What `recompose` needs and nothing else does: a frame can be drawn over the
+   * last mask only when there is one, and a resize, a reset or a fresh
+   * compositor has none. Cleared by `fit` and `reset`, set at the end of
+   * `compose`.
+   */
+  private maskReady = false;
   /** Coverage carried between frames, so edges settle instead of shimmering. */
   private maskHistory: Uint8ClampedArray | null = null;
   /** How much is moving around each pixel, which is what sets its blend rate. */
@@ -353,6 +362,7 @@ export class MaskCompositor {
    * frames back on the strength of a flicker from before the pause.
    */
   reset(): void {
+    this.maskReady = false;
     this.maskHistory = null;
     // The edge's hold goes with the history: what a cell showed before the
     // pause must not decide what it takes to show it after. Nor does the
@@ -664,6 +674,33 @@ export class MaskCompositor {
     }
     featheredCtx.restore();
 
+    this.paintComposite(frame, width, height);
+    this.maskReady = true;
+  }
+
+  /**
+   * Draw this camera frame over the mask the LAST segmented frame left behind.
+   *
+   * What lets the effect keep up on a machine that cannot afford a segmentation
+   * every frame: the person still moves at the full frame rate and only the edge
+   * trails, where skipping the frame would have frozen the picture. False when
+   * there is no mask to draw over (nothing segmented yet, a reset, or a camera
+   * that changed shape), so the caller segments instead.
+   */
+  recompose(frame: CompositorFrame): boolean {
+    if (!this.maskReady) return false;
+    if (frame.width && frame.height && (frame.width !== this.width || frame.height !== this.height)) return false;
+    this.paintComposite(frame, this.width, this.height);
+    return true;
+  }
+
+  /**
+   * The background, then the person over it, through the finished mask.
+   *
+   * The tail of `compose`, shared with `recompose` so a frame drawn over a
+   * reused mask is drawn exactly as a freshly segmented one is.
+   */
+  private paintComposite(frame: CompositorFrame, width: number, height: number): void {
     // The background goes down AFTER the mask is built, not before as it used
     // to, because the blurred room is now made without the person in it and
     // needs the mask to cut them out. See `drawVeiledRoom`.
@@ -731,6 +768,9 @@ export class MaskCompositor {
   /** Re-size every grid-derived buffer to the current frame, and drop the
    *  frame-to-frame memory that was measured against the old one. */
   private fit(frameWidth: number, frameHeight: number): void {
+    // Resizing a canvas clears it, and the mask there was measured against the
+    // old size either way.
+    this.maskReady = false;
     const grid = this.gridSpec;
     this.dilateRadii = maskDilatePx(frameWidth, grid);
     this.gapSpanReach = maskGapSpanPx(frameWidth, grid);

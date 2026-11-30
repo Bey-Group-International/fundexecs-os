@@ -46,6 +46,11 @@ export type MainToWorker =
   | { kind: "effect"; effect: BackgroundEffect; image: ImageBitmap | null }
   /** Stop compositing but keep the worker, for a camera switched off. */
   | { kind: "pause"; paused: boolean }
+  /**
+   * The simplified effect, on or off: no segmentation, the room drawn out of
+   * focus. What the room asks for when the machine cannot keep up.
+   */
+  | { kind: "lite"; on: boolean }
   /** Shut down: close the segmenter, the surfaces and the streams. */
   | { kind: "stop" };
 
@@ -252,6 +257,8 @@ export function isMainToWorker(value: unknown): value is MainToWorker {
       return effect(m.effect) && (m.image === null || typeof m.image === "object");
     case "pause":
       return typeof m.paused === "boolean";
+    case "lite":
+      return typeof m.on === "boolean";
     case "stop":
       return true;
     default:

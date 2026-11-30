@@ -109,6 +109,8 @@ export class MaskDriver {
   private ticker: ReturnType<typeof setInterval> | null = null;
   private destroyed = false;
   private paused = false;
+  /** The simplified effect: no segmentation, the room drawn out of focus. See `setLite`. */
+  private lite = false;
   /** Whether the track the room is sending came from the worker. */
   private liveIsWorker = false;
   private liveTrack: MediaStreamTrack | null = null;
@@ -196,6 +198,23 @@ export class MaskDriver {
     this.processor?.setPaused(paused);
     this.post({ kind: "pause", paused });
     void this.dispatch({ kind: "paused", paused, nowMs: now() });
+  }
+
+  /**
+   * Simplify the effect, or put the full one back.
+   *
+   * What the room asks for when the machine cannot keep up even with the mask
+   * refreshed as rarely as it ever is: the room goes out of focus and nothing is
+   * segmented, rather than the effect being given up and the room shown as it is.
+   * Private, and cheap enough for any machine. Sent to both pipelines for the
+   * same reason `setEffect` is: either may be feeding the room, and this must not
+   * depend on knowing which.
+   */
+  setLite(on: boolean): void {
+    if (this.destroyed || on === this.lite) return;
+    this.lite = on;
+    this.processor?.setLite(on);
+    this.post({ kind: "lite", on });
   }
 
   /**
@@ -343,6 +362,7 @@ export class MaskDriver {
     this.processor = built;
     built.setEffect(this.effect, this.image);
     if (this.paused) built.setPaused(true);
+    if (this.lite) built.setLite(true);
     this.liveIsWorker = false;
     this.liveTrack = built.track;
     this.callbacks.onTrack(built.track);
@@ -408,6 +428,7 @@ export class MaskDriver {
     // its own `effect` message once the session exists.
     if (this.effect.kind === "custom" && this.image) void this.sendBitmap(this.image, this.imageToken);
     if (this.paused) this.post({ kind: "pause", paused: true });
+    if (this.lite) this.post({ kind: "lite", on: true });
     return null;
   }
 

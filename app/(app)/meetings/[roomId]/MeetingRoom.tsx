@@ -92,7 +92,9 @@ import {
   needsSegmentation,
   sameEffect,
   shouldSuspendEffect,
-  suspensionMessage,
+  simplifiedMessage,
+  liteRetryDelayMs,
+  type SuspendReason,
   type BackgroundEffect,
 } from "@/lib/meetings/backgrounds";
 import {
@@ -1189,6 +1191,60 @@ export function MeetingRoom({ roomCode }: { roomCode: string }) {
   // Sticky once tripped. A background that switched itself off and then back on
   // as the numbers wobbled would be worse than either state.
   const bgSuspendedRef = useRef(false);
+  /** Why the effect is simplified right now, or null when it is running in full. */
+  const liteReasonRef = useRef<SuspendReason | null>(null);
+  /** The pending automatic retry, and how many have been made. */
+  const liteTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const liteAttemptRef = useRef(0);
+
+  /**
+   * Put the full effect back, and forget the simplification.
+   *
+   * `resetAttempts` is for the member's own press, which says they want it and
+   * is a fresh start; the timer's retry keeps its count, so a machine that cannot
+   * do it is asked less and less often rather than every thirty seconds.
+   */
+  const liftSimplified = useCallback((opts: { resetAttempts?: boolean } = {}) => {
+    if (liteTimerRef.current) { clearTimeout(liteTimerRef.current); liteTimerRef.current = null; }
+    liteReasonRef.current = null;
+    maskRef.current?.setLite(false);
+    bgSuspendedRef.current = false;
+    suspendedEffectRef.current = null;
+    setSuspendedEffect(null);
+    setBgNotice(null);
+    if (opts.resetAttempts) liteAttemptRef.current = 0;
+  }, []);
+
+  /**
+   * Keep the effect, in its simplest form, when the device or the link cannot
+   * keep up.
+   *
+   * It used to be given up: the camera went out as it is, which is the room the
+   * member chose a background to hide, and getting it back took a press. Now the
+   * room stays out of focus, so it stays private; nothing is segmented, so it is
+   * cheap on any machine; and a CPU simplification tries the full effect again
+   * by itself, on a delay that grows, while a bandwidth one lifts when the link
+   * recovers (the effect on `bwMode` below). Sticky in between, as ever: an
+   * effect that came and went as the numbers wobbled would be worse than either.
+   */
+  const simplifyBackground = useCallback((reason: SuspendReason) => {
+    bgSuspendedRef.current = true;
+    liteReasonRef.current = reason;
+    suspendedEffectRef.current = bgEffectRef.current;
+    setSuspendedEffect(bgEffectRef.current);
+    maskRef.current?.setLite(true);
+    const delay = reason === "cpu" ? liteRetryDelayMs(liteAttemptRef.current) : null;
+    setBgNotice(simplifiedMessage(reason, reason === "bandwidth" || delay !== null));
+    if (liteTimerRef.current) { clearTimeout(liteTimerRef.current); liteTimerRef.current = null; }
+    if (delay !== null) {
+      liteTimerRef.current = setTimeout(() => {
+        liteTimerRef.current = null;
+        liteAttemptRef.current += 1;
+        liftSimplified();
+      }, delay);
+    }
+  }, [liftSimplified]);
+  useEffect(() => () => { if (liteTimerRef.current) clearTimeout(liteTimerRef.current); }, []);
   // Guards the async build below: two quick picks would otherwise each start a
   // driver, and the loser would keep a camera tap and a render loop alive.
   const maskBuildingRef = useRef(false);
@@ -1523,16 +1579,17 @@ export function MeetingRoom({ roomCode }: { roomCode: string }) {
   // remaining budget on scenery. The CPU half of this rule is applied from
   // inside the processor's frame loop; both defer to shouldSuspendEffect.
   useEffect(() => {
+    // The link has recovered: lift what a tight link had simplified.
+    if (liteReasonRef.current === "bandwidth" && bwMode !== "audio-only") {
+      liftSimplified();
+      return;
+    }
     if (bgSuspendedRef.current || !needsSegmentation(bgEffectRef.current)) return;
     const decision = shouldSuspendEffect({ bwMode, consecutiveSlowFrames: 0 });
     if (!decision.suspend || !decision.reason) return;
-    bgSuspendedRef.current = true;
-    suspendedEffectRef.current = bgEffectRef.current;
-    setSuspendedEffect(bgEffectRef.current);
-    setBgNotice(suspensionMessage(decision.reason));
-    // A suspension, not a choice: the stored preference survives for next call.
-    void applyBackgroundRef.current(NO_BACKGROUND, null, "suspension");
-  }, [bwMode]);
+    // Simplified, not given up, so the stored preference is untouched either way.
+    simplifyBackground(decision.reason);
+  }, [bwMode, liftSimplified, simplifyBackground]);
   useEffect(() => { peerMicOnRef.current = peerMicOn; }, [peerMicOn]);
   useEffect(() => { peerVideoRef.current = peerVideo; }, [peerVideo]);
 
@@ -5376,6 +5433,9 @@ export function MeetingRoom({ roomCode }: { roomCode: string }) {
   ) => {
     bgEffectRef.current = effect;
     setBgEffect(effect);
+    // A deliberate choice is a fresh start: whatever had simplified the effect
+    // has been told to the member, and they are asking for this one anyway.
+    if (cause === "choice" && liteReasonRef.current) liftSimplified({ resetAttempts: true });
     // The remembered background is the member's CHOICE, and a suspension is not
     // one. The suspension paths used to come through here like any pick and
     // overwrite the stored choice with "none" — so one tight-bandwidth moment,
@@ -5452,13 +5512,10 @@ export function MeetingRoom({ roomCode }: { roomCode: string }) {
             if (bgSuspendedRef.current) return;
             const decision = shouldSuspendEffect({ bwMode: bwModeRef.current, consecutiveSlowFrames: consecutive });
             if (!decision.suspend || !decision.reason) return;
-            bgSuspendedRef.current = true;
-            suspendedEffectRef.current = bgEffectRef.current;
-            setSuspendedEffect(bgEffectRef.current);
-            setBgNotice(suspensionMessage(decision.reason));
-            // A suspension, not a choice — the member's stored preference
-            // survives for their next call. See applyBackground.
-            void applyBackgroundRef.current(NO_BACKGROUND, null, "suspension");
+            // The mask segments less often first (see Cadence), so this is only
+            // reached when the machine cannot keep up even then. Simplified, not
+            // given up, so the room stays out of focus rather than shown.
+            simplifyBackground(decision.reason);
           },
           onUnavailable: () => {
             setBgUnavailable(true);
@@ -5509,6 +5566,9 @@ export function MeetingRoom({ roomCode }: { roomCode: string }) {
         return;
       }
       maskRef.current = mask;
+      // A simplification asked for while this was still building, which the
+      // driver could not hear.
+      if (liteReasonRef.current) mask.setLite(true);
     }
 
     // What is wanted NOW, not what this call was asked for. A pick made while
@@ -5546,7 +5606,7 @@ export function MeetingRoom({ roomCode }: { roomCode: string }) {
     // costs a member their video.
     const track = maskRef.current.track;
     if (track) onMaskTrackRef.current(track);
-  }, [shareOn, swapOutgoingVideo, abandonBackground]);
+  }, [shareOn, swapOutgoingVideo, abandonBackground, simplifyBackground, liftSimplified]);
 
   // The processor callbacks are created once but need the current handler, and
   // the handler needs itself to fall back to "none".
@@ -5566,12 +5626,15 @@ export function MeetingRoom({ roomCode }: { roomCode: string }) {
   const restoreBackground = useCallback(() => {
     const effect = suspendedEffectRef.current;
     if (!effect) return;
+    // Simplified, not given up: the effect is still running, so lifting the
+    // simplification is all it takes, and a press is a fresh start for the retries.
+    if (liteReasonRef.current && maskRef.current) { liftSimplified({ resetAttempts: true }); return; }
     suspendedEffectRef.current = null;
     setSuspendedEffect(null);
     bgSuspendedRef.current = false;
     setBgNotice(null);
     void applyBackgroundRef.current(effect, null, "choice");
-  }, []);
+  }, [liftSimplified]);
 
   /**
    * Adopt a newly opened camera device.
