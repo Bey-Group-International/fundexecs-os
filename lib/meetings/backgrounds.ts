@@ -1857,6 +1857,160 @@ export function countsAsSlowFrame(input: {
   return input.nowMs - input.segmentingSinceMs >= SEGMENTER_WARMUP_MS;
 }
 
+// ── Keeping up: segment less often before giving the effect up ────────────────
+
+/**
+ * How many output frames share one segmentation, from every frame to one in six.
+ *
+ * Segmentation and the mask readback are the expensive part of a frame; the
+ * composite that follows is cheap. A machine that cannot afford 24 segmentations
+ * a second used to have exactly one answer, which was to give the effect up
+ * altogether after a couple of seconds of trying. This is the step in between:
+ * keep the effect, keep the person moving at the full frame rate, and refresh
+ * the mask less often. The cost is edges that trail a quick movement, which is
+ * what a slow machine was going to show anyway, as stutter.
+ */
+export const CADENCE_EVERY = [1, 2, 3, 4, 6] as const;
+
+/** Over-budget segmented frames in a row before stepping down a level. About a third of a second of trying. */
+export const CADENCE_STEP_DOWN_RUN = 8;
+
+/** A frame has to cost under this share of the budget to count as proof the machine has room. */
+export const CADENCE_HEADROOM = 0.6;
+
+/** How long the machine has to stay comfortable before the level is raised again. */
+export const CADENCE_STEP_UP_MS = 15_000;
+
+/**
+ * The longest wait before raising the level again.
+ *
+ * Doubled each time a step down follows a step up, so a machine that is right
+ * on the edge settles at the lower level for good-sized stretches instead of
+ * oscillating between the two every fifteen seconds.
+ */
+export const CADENCE_STEP_UP_MAX_MS = 120_000;
+
+/**
+ * How often the mask is refreshed, and when that should change.
+ *
+ * One of these per pipeline, and the same rules on both threads: the main
+ * thread's processor and the worker's frame loop both build one. Mutable by
+ * design, because it lives inside a per-frame loop where an allocation per
+ * decision is a cost, and has no clock of its own, so a test drives it with the
+ * times it chooses.
+ */
+export class Cadence {
+  private levelIndex = 0;
+  private frame = 0;
+  private slowRun = 0;
+  private comfortableSince: number | null = null;
+  private stepUpAfterMs = CADENCE_STEP_UP_MS;
+
+  /** How many frames share one segmentation right now. */
+  get every(): number {
+    return CADENCE_EVERY[this.levelIndex];
+  }
+
+  /** Whether this is the least often the mask will ever be refreshed. */
+  get atFloor(): boolean {
+    return this.levelIndex === CADENCE_EVERY.length - 1;
+  }
+
+  /**
+   * Over-budget segmented frames in a row, counted only at the floor.
+   *
+   * What the room's suspension reads. Above the floor the cadence is the
+   * response to slowness, so there is nothing for the room to do about it yet;
+   * at the floor there is nothing left to give up but the effect.
+   */
+  get floorSlowRun(): number {
+    return this.atFloor ? this.slowRun : 0;
+  }
+
+  /**
+   * Whether the frame about to be drawn should be segmented.
+   *
+   * Called once per drawn frame. The first frame of a run always is, because a
+   * frame with no mask behind it has nothing to reuse.
+   */
+  shouldSegment(): boolean {
+    const due = this.frame % this.every === 0;
+    this.frame += 1;
+    return due;
+  }
+
+  /**
+   * Fold in what a SEGMENTED frame cost.
+   *
+   * Never called for a frame that only re-composited, whose cost says nothing
+   * about segmentation. `warm` is false during the segmenter's start-up, which is
+   * slow by a wide margin on every machine and is not evidence about this one.
+   */
+  observe(costMs: number, nowMs: number, warm: boolean): void {
+    if (!warm) return;
+    if (costMs > FRAME_BUDGET_MS) {
+      this.comfortableSince = null;
+      this.slowRun += 1;
+      if (this.slowRun >= CADENCE_STEP_DOWN_RUN && !this.atFloor) {
+        this.levelIndex += 1;
+        this.slowRun = 0;
+        // A step down is proof the last step up was premature.
+        this.stepUpAfterMs = Math.min(this.stepUpAfterMs * 2, CADENCE_STEP_UP_MAX_MS);
+      }
+      return;
+    }
+    this.slowRun = 0;
+    if (this.levelIndex === 0 || costMs > FRAME_BUDGET_MS * CADENCE_HEADROOM) {
+      this.comfortableSince = null;
+      return;
+    }
+    this.comfortableSince ??= nowMs;
+    if (nowMs - this.comfortableSince >= this.stepUpAfterMs) {
+      this.levelIndex -= 1;
+      this.comfortableSince = null;
+    }
+  }
+
+  /** Back to every frame, for a new effect on a new camera. */
+  reset(): void {
+    this.levelIndex = 0;
+    this.frame = 0;
+    this.slowRun = 0;
+    this.comfortableSince = null;
+    this.stepUpAfterMs = CADENCE_STEP_UP_MS;
+  }
+}
+
+/**
+ * How long to leave the simplified effect on before trying the full one again.
+ *
+ * `attempt` counts the retries already made. Doubling from half a minute, so a
+ * machine that genuinely cannot do it is asked twice an hour rather than every
+ * thirty seconds, and a transient spike (somebody opened a heavy tab) is
+ * forgiven quickly. Null once the attempts are spent, after which the member's
+ * own press is what brings it back.
+ */
+export const LITE_RETRY_BASE_MS = 30_000;
+export const LITE_RETRY_ATTEMPTS = 4;
+export function liteRetryDelayMs(attempt: number): number | null {
+  if (!Number.isInteger(attempt) || attempt < 0 || attempt >= LITE_RETRY_ATTEMPTS) return null;
+  return LITE_RETRY_BASE_MS * 2 ** attempt;
+}
+
+/**
+ * What to tell someone whose background was simplified because the device or the
+ * link could not keep up.
+ *
+ * Says what the other people on the call see, because "paused" used to mean
+ * "your room is now visible", and this does not: the room is out of focus, not
+ * shown. `comesBack` is whether the room will try the full effect again by
+ * itself, which decides whether the sentence promises it.
+ */
+export function simplifiedMessage(reason: SuspendReason, comesBack: boolean): string {
+  const why = reason === "bandwidth" ? "the connection is tight" : "your device is busy";
+  return `Background effect simplified — ${why}, so your room is blurred for now.${comesBack ? " It will come back on its own." : ""}`;
+}
+
 /** What to tell someone whose background just switched itself off. */
 export function suspensionMessage(reason: SuspendReason): string {
   if (reason === "bandwidth") {

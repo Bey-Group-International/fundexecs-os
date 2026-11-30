@@ -151,3 +151,40 @@ it("lists nothing, not an error, before the table exists", async () => {
   tables.recording_shares = { data: null, error: { code: "42P01" } };
   expect(await (await GET(new NextRequest("http://localhost/x"), { params })).json()).toEqual({ shares: [] });
 });
+
+describe("a link never outlives the recording it plays", () => {
+  const DAY = 86_400_000;
+  const recording = (expiresInMs: number) => ({
+    data: { id: "r1", deleted_at: null, mime_type: "video/webm;codecs=vp9,opus", expires_at: new Date(Date.now() + expiresInMs).toISOString() },
+    error: null,
+  });
+
+  it("ends a 90-day link when a recording with 10 days left does", async () => {
+    tables.live_meeting_recordings = recording(10 * DAY);
+    await POST(post({ startMs: 0, endMs: 10_000, days: 90 }), { params });
+    const expires = Date.parse((inserts[0] as { expires_at: string }).expires_at);
+    expect(expires).toBeLessThanOrEqual(Date.now() + 10 * DAY + 1000);
+    expect(expires).toBeGreaterThan(Date.now() + 10 * DAY - 60_000);
+  });
+
+  it("keeps the asked-for length when the recording outlasts it", async () => {
+    tables.live_meeting_recordings = recording(80 * DAY);
+    await POST(post({ startMs: 0, endMs: 10_000, days: 7 }), { params });
+    const expires = Date.parse((inserts[0] as { expires_at: string }).expires_at);
+    expect(Math.abs(expires - (Date.now() + 7 * DAY))).toBeLessThan(60_000);
+  });
+
+  it("refuses to make a link on a recording already past its retention", async () => {
+    tables.live_meeting_recordings = recording(-1000);
+    const res = await POST(post({ startMs: 0, endMs: 10_000 }), { params });
+    expect(res.status).toBe(410);
+    expect(inserts).toEqual([]);
+  });
+
+  it("falls back to the asked-for length when the recording has no expiry on it", async () => {
+    // The default fixture carries no expires_at.
+    await POST(post({ startMs: 0, endMs: 10_000, days: 30 }), { params });
+    const expires = Date.parse((inserts[0] as { expires_at: string }).expires_at);
+    expect(Math.abs(expires - (Date.now() + 30 * DAY))).toBeLessThan(60_000);
+  });
+});

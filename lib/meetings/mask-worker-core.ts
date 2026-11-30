@@ -22,7 +22,7 @@
 // that would otherwise only be discovered in a real call.
 
 import type { CompositorFrame, MaskSample, Surface2D } from "@/lib/meetings/mask-compositor";
-import { OUTPUT_FPS, countsAsSlowFrame, shouldDrawFrame } from "@/lib/meetings/backgrounds";
+import { Cadence, OUTPUT_FPS, SEGMENTER_WARMUP_MS, shouldDrawFrame } from "@/lib/meetings/backgrounds";
 import {
   accumulateTiming,
   createTimingAccumulator,
@@ -67,6 +67,8 @@ export interface FrameCompositor {
   readonly surface: Surface2D;
   prepareSegmentInput(frame: CompositorFrame): Surface2D;
   compose(frame: CompositorFrame, sample: MaskSample): void;
+  /** Draw over the last mask, for a frame that is not being segmented. False when there is none. */
+  recompose(frame: CompositorFrame): boolean;
   passThrough(frame: CompositorFrame): void;
 }
 
@@ -103,13 +105,19 @@ export interface FrameLoopDeps<TResult, TOut> {
   onDelivered?: (index: number) => void;
   onStats: (report: TimingReport) => void;
   /**
-   * Consecutive over-budget frames, as a running count, zero when it breaks.
+   * Consecutive over-budget segmented frames at the slowest cadence, as a running
+   * count, zero when it breaks.
    *
    * The main thread's processor has always reported this and the room suspends
    * the effect on a long run of it. The worker did not, so once the room moved
    * onto the worker NOTHING was watching whether the machine could keep up --
    * the one place the number matters most, because it is the path the member
    * spends the call on.
+   *
+   * Counted only once the mask is already being refreshed as rarely as it ever
+   * will be (see `Cadence`): above that, slowness is answered by segmenting less
+   * often and the room has nothing to do, so reporting it would have the effect
+   * given up while there was still a cheaper way to keep it.
    */
   onSlowFrames?: (consecutive: number) => void;
   /** Reported once per cause, not per frame: a broken loop at 24fps would
@@ -135,8 +143,18 @@ export class MaskFrameLoop<TResult, TOut> {
   private stopped = false;
   /** When the last frame was actually composited, for pacing. Null draws. */
   private lastDrawnAt: number | null = null;
-  /** Consecutive frames over budget, which is what "not keeping up" means. */
-  private slowFrames = 0;
+  /** How often a frame is segmented, and when that changes. */
+  private readonly cadence = new Cadence();
+  /** The slow run last reported, so the room hears of a change and not of every frame. */
+  private reportedRun = 0;
+  /**
+   * Simplified: no segmentation, the whole frame drawn out of focus.
+   *
+   * What the room asks for when the machine cannot keep up even at the slowest
+   * cadence. Private, because the room stays out of focus; cheap, because no
+   * model runs. The segmenter is kept, not closed, so lifting it is immediate.
+   */
+  private lite = false;
   /** When the first segmented frame ran; the slow run only counts after the warm-up. */
   private segmentingSince: number | null = null;
   /** Causes already reported, so a loop failing every frame says it once. */
@@ -161,7 +179,13 @@ export class MaskFrameLoop<TResult, TOut> {
     // not here: a runtime attached long before the camera produces anything
     // would otherwise be judged warm on its very first inference.
     this.segmentingSince = null;
-    this.slowFrames = 0;
+    this.cadence.reset();
+    this.reportedRun = 0;
+  }
+
+  /** Stop segmenting and draw the room out of focus, or go back to the full effect. */
+  setLite(on: boolean): void {
+    this.lite = on;
   }
 
   /** Frames that reached the sink, which is what settles the first-frame deadline. */
@@ -229,9 +253,17 @@ export class MaskFrameLoop<TResult, TOut> {
       // No segmenter yet -- the 12MB runtime is still arriving. The plain camera
       // goes out rather than nothing: a black tile is video nobody can see, and
       // in the green room it is somebody deciding their camera is broken.
-      if (!d.segmenter) {
+      if (!d.segmenter || this.lite) {
         d.compositor.passThrough(drawable);
-        return this.emit(frame, started, readbackMs, chainMs);
+        return this.emit(frame, started, readbackMs, chainMs, false);
+      }
+
+      // A frame between two segmentations is drawn over the last mask. It is the
+      // same chain's output, a few frames old at the edge, and it is what lets a
+      // slow machine keep the effect: where this used to be segment-or-give-up.
+      // No mask yet, or one measured at another size, falls through to segment.
+      if (!this.cadence.shouldSegment() && d.compositor.recompose(drawable)) {
+        return this.emit(frame, started, readbackMs, chainMs, false);
       }
 
       if (this.segmentingSince === null) this.segmentingSince = started;
@@ -270,7 +302,7 @@ export class MaskFrameLoop<TResult, TOut> {
         d.compositor.passThrough(drawable);
       }
 
-      return this.emit(frame, started, readbackMs, chainMs);
+      return this.emit(frame, started, readbackMs, chainMs, true);
     } catch (err) {
       this.report(`frame-failed: ${describe(err)}`);
       return false;
@@ -281,7 +313,7 @@ export class MaskFrameLoop<TResult, TOut> {
   }
 
   /** Build the outgoing frame, deliver it, and fold in this frame's timing. */
-  private emit(frame: IncomingFrame, started: number, readbackMs: number, chainMs: number): boolean {
+  private emit(frame: IncomingFrame, started: number, readbackMs: number, chainMs: number, segmented: boolean): boolean {
     const d = this.deps;
     const init: OutgoingFrameInit = { timestamp: frame.timestamp };
     // Carried only when the camera gave one. A generator rejects a duration of
@@ -310,17 +342,22 @@ export class MaskFrameLoop<TResult, TOut> {
       const totalMs = d.now() - started;
       const timing: FrameTiming = { readbackMs, chainMs, totalMs };
       accumulateTiming(this.timing, timing);
-      // Counted as a RUN, as the main thread counts it: one long frame is a
-      // garbage collection pause, and a machine that is genuinely too slow
-      // produces them one after another. `backgrounds.ts` owns how long a run
-      // has to be before the room acts on it, and how long a segmenter gets
-      // to warm up before its frames are evidence at all.
-      if (countsAsSlowFrame({ costMs: totalMs, segmentingSinceMs: this.segmentingSince, nowMs: d.now() })) {
-        this.slowFrames += 1;
-        d.onSlowFrames?.(this.slowFrames);
-      } else if (this.slowFrames !== 0) {
-        this.slowFrames = 0;
-        d.onSlowFrames?.(0);
+      // Only a SEGMENTED frame is evidence: one that re-composited, or that went
+      // out unmasked, costs little whatever the machine is like. Counted as a RUN,
+      // as the main thread counts it: one long frame is a garbage collection
+      // pause, and a machine that is genuinely too slow produces them one after
+      // another. `backgrounds.ts` owns how long a run has to be, how long a
+      // segmenter gets to warm up before its frames count, and what to do about a
+      // slow one before the room is told.
+      if (segmented) {
+        const at = d.now();
+        const warm = this.segmentingSince !== null && at - this.segmentingSince >= SEGMENTER_WARMUP_MS;
+        this.cadence.observe(totalMs, at, warm);
+        const run = this.cadence.floorSlowRun;
+        if (run !== this.reportedRun) {
+          this.reportedRun = run;
+          d.onSlowFrames?.(run);
+        }
       }
       if (shouldReportStats(this.timing.frames)) {
         d.onStats(timingReport(this.timing));

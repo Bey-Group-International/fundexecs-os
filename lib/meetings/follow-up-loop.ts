@@ -420,9 +420,6 @@ export function followUpQueue(
   now: number,
 ): FollowUpQueue {
   const byId = new Map(meetings.map((m) => [m.id, m]));
-  const notSent = meetings
-    .filter((m) => m.ended_at && !DONE_FOLLOWUP.has(m.followup_status ?? ""))
-    .sort((a, b) => Date.parse(b.ended_at ?? "") - Date.parse(a.ended_at ?? ""));
 
   // Each person's latest row per meeting.
   const latest = new Map<string, (typeof sends)[number]>();
@@ -443,6 +440,12 @@ export function followUpQueue(
     }
   }
   awaiting.sort((a, b) => Date.parse(a.sentAt) - Date.parse(b.sentAt));
+  // Scheduling a follow-up never moves `followup_status` off "draft", so a
+  // meeting with sends queued used to be listed twice: "not sent" and
+  // "scheduled". It is scheduled, and that is the one place it belongs.
+  const notSent = meetings
+    .filter((m) => m.ended_at && !DONE_FOLLOWUP.has(m.followup_status ?? "") && !scheduledBy.has(m.id))
+    .sort((a, b) => Date.parse(b.ended_at ?? "") - Date.parse(a.ended_at ?? ""));
   const scheduled = [...scheduledBy.entries()]
     .map(([id, v]) => ({ meeting: byId.get(id)!, ...v }))
     .sort((a, b) => Date.parse(a.at) - Date.parse(b.at));

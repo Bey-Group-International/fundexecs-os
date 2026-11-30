@@ -1,5 +1,15 @@
 
 import {
+  CADENCE_EVERY,
+  CADENCE_HEADROOM,
+  CADENCE_STEP_DOWN_RUN,
+  CADENCE_STEP_UP_MAX_MS,
+  CADENCE_STEP_UP_MS,
+  Cadence,
+  LITE_RETRY_ATTEMPTS,
+  LITE_RETRY_BASE_MS,
+  liteRetryDelayMs,
+  simplifiedMessage,
   BACKGROUND_PREF_KEY,
   FRAME_BUDGET_MS,
   NATIVE_TEMPLATES,
@@ -1730,5 +1740,166 @@ describe("countsAsSlowFrame", () => {
   it("is a warm-up longer than any measured start and shorter than a call", () => {
     expect(SEGMENTER_WARMUP_MS).toBeGreaterThanOrEqual(3_000);
     expect(SEGMENTER_WARMUP_MS).toBeLessThanOrEqual(10_000);
+  });
+});
+
+describe("Cadence: segmenting less often before giving the effect up", () => {
+  const SLOW = FRAME_BUDGET_MS + 20;
+  const EASY = FRAME_BUDGET_MS * CADENCE_HEADROOM - 5;
+  /** `n` segmented frames of this cost, one every 42ms from `start`. */
+  const feed = (c: Cadence, n: number, cost: number, start = 0) => {
+    for (let i = 0; i < n; i += 1) c.observe(cost, start + i * 42, true);
+    return start + n * 42;
+  };
+
+  it("starts by segmenting every frame, the first included", () => {
+    const c = new Cadence();
+    expect(c.every).toBe(1);
+    expect([c.shouldSegment(), c.shouldSegment(), c.shouldSegment()]).toEqual([true, true, true]);
+  });
+
+  it("segments one frame in N and reuses the mask for the rest", () => {
+    const c = new Cadence();
+    feed(c, CADENCE_STEP_DOWN_RUN, SLOW);
+    expect(c.every).toBe(2);
+    expect(Array.from({ length: 6 }, () => c.shouldSegment())).toEqual([true, false, true, false, true, false]);
+  });
+
+  it("steps down a level after a run of slow segmented frames, not after one", () => {
+    const c = new Cadence();
+    feed(c, CADENCE_STEP_DOWN_RUN - 1, SLOW);
+    expect(c.every).toBe(1);
+    feed(c, 1, SLOW);
+    expect(c.every).toBe(2);
+  });
+
+  it("a single slow frame among good ones is a garbage collection pause, not a verdict", () => {
+    const c = new Cadence();
+    for (let i = 0; i < 100; i += 1) c.observe(i % 10 === 0 ? SLOW : EASY, i * 42, true);
+    expect(c.every).toBe(1);
+  });
+
+  it("goes down level by level to the floor and no further", () => {
+    const c = new Cadence();
+    const seen: number[] = [c.every];
+    for (let i = 0; i < CADENCE_EVERY.length * CADENCE_STEP_DOWN_RUN + 20; i += 1) {
+      c.observe(SLOW, i * 42, true);
+      if (c.every !== seen[seen.length - 1]) seen.push(c.every);
+    }
+    expect(seen).toEqual([...CADENCE_EVERY]);
+    expect(c.atFloor).toBe(true);
+  });
+
+  it("counts a slow run for the room only once there is nothing left to give up but the effect", () => {
+    const c = new Cadence();
+    expect(c.floorSlowRun).toBe(0);
+    feed(c, CADENCE_STEP_DOWN_RUN, SLOW);
+    expect(c.atFloor).toBe(false);
+    expect(c.floorSlowRun).toBe(0);
+    feed(c, (CADENCE_EVERY.length - 2) * CADENCE_STEP_DOWN_RUN, SLOW);
+    expect(c.atFloor).toBe(true);
+    feed(c, 10, SLOW);
+    expect(c.floorSlowRun).toBe(10);
+    // One good frame ends the run, as it always did.
+    feed(c, 1, EASY);
+    expect(c.floorSlowRun).toBe(0);
+  });
+
+  it("does not judge the segmenter while it is warming up", () => {
+    const c = new Cadence();
+    for (let i = 0; i < 200; i += 1) c.observe(SLOW * 5, i * 42, false);
+    expect(c.every).toBe(1);
+  });
+
+  it("raises the level again once the machine has stayed comfortable long enough", () => {
+    const c = new Cadence();
+    let t = feed(c, CADENCE_STEP_DOWN_RUN, SLOW);
+    expect(c.every).toBe(2);
+    // Not before the wait is over...
+    c.observe(EASY, t, true);
+    c.observe(EASY, t + CADENCE_STEP_UP_MS * 2 - 1, true);
+    expect(c.every).toBe(2);
+    // ...and after it.
+    c.observe(EASY, t + CADENCE_STEP_UP_MS * 2 + 1, true);
+    expect(c.every).toBe(1);
+  });
+
+  it("does not raise the level on frames that are inside the budget but not comfortable", () => {
+    const c = new Cadence();
+    const t = feed(c, CADENCE_STEP_DOWN_RUN, SLOW);
+    const tight = FRAME_BUDGET_MS - 1;
+    for (let i = 0; i < 2000; i += 1) c.observe(tight, t + i * 42, true);
+    expect(c.every).toBe(2);
+  });
+
+  it("restarts the wait when a slow frame breaks a comfortable stretch", () => {
+    const c = new Cadence();
+    const t = feed(c, CADENCE_STEP_DOWN_RUN, SLOW);
+    c.observe(EASY, t, true);
+    c.observe(SLOW, t + 20_000, true);
+    c.observe(EASY, t + 20_100, true);
+    c.observe(EASY, t + 20_100 + CADENCE_STEP_UP_MS, true);
+    expect(c.every).toBe(2);
+  });
+
+  it("waits longer to step up each time a step up proves premature, up to a cap", () => {
+    const c = new Cadence();
+    let t = 0;
+    let waited = CADENCE_STEP_UP_MS;
+    for (let round = 0; round < 8; round += 1) {
+      t = feed(c, CADENCE_STEP_DOWN_RUN, SLOW, t);       // down
+      c.observe(EASY, t, true);
+      const wait = Math.min(CADENCE_STEP_UP_MS * 2 ** (round + 1), CADENCE_STEP_UP_MAX_MS);
+      c.observe(EASY, t + wait - 1, true);
+      expect(c.every).toBe(2);                           // still waiting
+      c.observe(EASY, t + wait + 1, true);
+      expect(c.every).toBe(1);                           // up
+      t += wait + 2;
+      waited = wait;
+    }
+    expect(waited).toBe(CADENCE_STEP_UP_MAX_MS);
+  });
+
+  it("starts over on reset", () => {
+    const c = new Cadence();
+    feed(c, CADENCE_STEP_DOWN_RUN, SLOW);
+    c.reset();
+    expect(c.every).toBe(1);
+    expect(c.shouldSegment()).toBe(true);
+  });
+});
+
+describe("liteRetryDelayMs", () => {
+  it("doubles from half a minute, so a machine that cannot do it is not asked every thirty seconds", () => {
+    expect([0, 1, 2, 3].map(liteRetryDelayMs)).toEqual([30_000, 60_000, 120_000, 240_000]);
+    expect(liteRetryDelayMs(0)).toBe(LITE_RETRY_BASE_MS);
+  });
+
+  it("gives up after a bounded number of tries, leaving the member's own press to bring it back", () => {
+    expect(liteRetryDelayMs(LITE_RETRY_ATTEMPTS)).toBeNull();
+    expect(liteRetryDelayMs(99)).toBeNull();
+  });
+
+  it("refuses nonsense", () => {
+    for (const bad of [-1, 1.5, Number.NaN]) expect(liteRetryDelayMs(bad)).toBeNull();
+  });
+});
+
+describe("simplifiedMessage", () => {
+  it("says the room is out of focus, not shown, which is the point of simplifying it", () => {
+    for (const reason of ["cpu", "bandwidth"] as const) {
+      expect(simplifiedMessage(reason, true)).toMatch(/blurred/);
+      expect(simplifiedMessage(reason, true)).not.toMatch(/switched off|paused/i);
+    }
+  });
+
+  it("names the cause the member can act on", () => {
+    expect(simplifiedMessage("cpu", false)).toMatch(/device is busy/);
+    expect(simplifiedMessage("bandwidth", false)).toMatch(/connection is tight/);
+  });
+
+  it("promises it will return only when it will", () => {
+    expect(simplifiedMessage("cpu", true)).toMatch(/come back on its own/);
+    expect(simplifiedMessage("cpu", false)).not.toMatch(/come back/);
   });
 });

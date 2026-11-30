@@ -13,7 +13,7 @@ jest.mock("@/lib/meetings/report-generation.server", () => ({
 }));
 jest.mock("@/lib/anthropic-client", () => ({ anthropicClient: () => ({}), LONG_RUN_TIMEOUT_MS: 1 }));
 
-import { MAX_RETRIES_PER_PASS, isBillingRefusal, runFailedReportRetry } from "./failed-report-retry.server";
+import { MAX_RETRIES_PER_PASS, isBillingRefusal, rotateCandidates, runFailedReportRetry } from "./failed-report-retry.server";
 
 const NOW = new Date("2026-10-19T15:00:00.000Z");
 
@@ -184,5 +184,36 @@ describe("isBillingRefusal", () => {
   it("recognises the credit message and nothing else", () => {
     expect(isBillingRefusal(new Error("400 Your credit balance is too low to access the Anthropic API."))).toBe(true);
     expect(isBillingRefusal(new Error("529 overloaded"))).toBe(false);
+  });
+});
+
+describe("fairness: a report that always fails does not starve the rest", () => {
+  const HOUR = 3_600_000;
+  const three = (): World => ({
+    blank: [report("r1", "m1"), report("r2", "m2"), report("r3", "m3")],
+    latest: { m1: "r1", m2: "r2", m3: "r3" },
+    meetings: { m1: meeting("m1"), m2: meeting("m2"), m3: meeting("m3") },
+  });
+
+  it("starts from a different candidate each hour, so each gets a turn", async () => {
+    const tried = new Set<string>();
+    for (let pass = 0; pass < 3; pass += 1) {
+      generateReportFromStoredTranscript.mockClear();
+      await run(three(), { now: new Date(NOW.getTime() + pass * HOUR) });
+      tried.add((generateReportFromStoredTranscript.mock.calls[0][1] as { meeting: { id: string } }).meeting.id);
+    }
+    expect([...tried].sort()).toEqual(["m1", "m2", "m3"]);
+  });
+
+  it("rotateCandidates moves the start one place an hour and loses nobody", () => {
+    const items = ["a", "b", "c"];
+    const starts = [0, 1, 2, 3].map((h) => rotateCandidates(items, h * HOUR, HOUR)[0]);
+    expect(new Set(starts).size).toBe(3);
+    expect(rotateCandidates(items, 5 * HOUR, HOUR).sort()).toEqual(["a", "b", "c"]);
+  });
+
+  it("leaves zero or one candidate alone", () => {
+    expect(rotateCandidates([], 123)).toEqual([]);
+    expect(rotateCandidates(["a"], 123)).toEqual(["a"]);
   });
 });

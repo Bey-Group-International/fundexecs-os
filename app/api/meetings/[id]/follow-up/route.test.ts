@@ -36,7 +36,11 @@ jest.mock("@/lib/email", () => ({
 }));
 jest.mock("@/lib/meetings/mailbox.server", () => ({ mailboxFor: (...a: unknown[]) => mailboxFor(...a) }));
 const recordSends = jest.fn();
-jest.mock("@/lib/meetings/follow-up-sends.server", () => ({ recordSends: (...a: unknown[]) => recordSends(...a) }));
+const recentlyHandled = jest.fn();
+jest.mock("@/lib/meetings/follow-up-sends.server", () => ({
+  recordSends: (...a: unknown[]) => recordSends(...a),
+  recentlyHandled: (...a: unknown[]) => recentlyHandled(...a),
+}));
 
 import { POST } from "./route";
 
@@ -99,6 +103,7 @@ beforeEach(() => {
   gated = false;
   recordFollowUpThreads.mockResolvedValue({ recorded: 0, tracked: 0 });
   recordSends.mockImplementation(async (_db: unknown, input: { sends: unknown[] }) => input.sends.length);
+  recentlyHandled.mockResolvedValue(new Set());
 });
 
 describe("permission", () => {
@@ -417,6 +422,44 @@ describe("the follow-up loop", () => {
     expect(sendEmail).not.toHaveBeenCalled();
     const sends = recordSends.mock.calls[0][1].sends;
     expect(sends[0]).toMatchObject({ email: "sarah@fund.test", status: "scheduled", scheduledFor: at, nudgeAfterDays: 3 });
+  });
+
+  it("does not email anyone twice for one press", async () => {
+    serviceEnv = true;
+    // The first press already wrote this person's row moments ago.
+    recentlyHandled.mockResolvedValue(new Set(["sarah@fund.test"]));
+    wire();
+    const res = await POST(req(), { params });
+    expect(res.status).toBe(409);
+    expect((await res.json()).duplicate).toBe(true);
+    expect(sendEmail).not.toHaveBeenCalled();
+    expect(recordSends).not.toHaveBeenCalled();
+  });
+
+  it("does not schedule a second copy for someone already scheduled", async () => {
+    serviceEnv = true;
+    recentlyHandled.mockResolvedValue(new Set(["sarah@fund.test"]));
+    wire();
+    const res = await POST(req({ sendAt: inAnHour() }), { params });
+    expect(res.status).toBe(409);
+    expect(recordSends).not.toHaveBeenCalled();
+  });
+
+  it("sends only to the people not already handled", async () => {
+    serviceEnv = true;
+    recentlyHandled.mockResolvedValue(new Set(["sarah@fund.test"]));
+    wire({ meeting: { ...MEETING, attendees: [...MEETING.attendees, { name: "Tom Lee", email: "tom@lp.test" }] } });
+    await POST(req(), { params });
+    expect(sendEmail).toHaveBeenCalledTimes(1);
+    expect(sendEmail).toHaveBeenCalledWith(expect.objectContaining({ to: expect.objectContaining({ email: "tom@lp.test" }) }));
+  });
+
+  it("does not run the guard where sends wait on approval", async () => {
+    serviceEnv = true;
+    gated = true;
+    wire();
+    await POST(req(), { params });
+    expect(recentlyHandled).not.toHaveBeenCalled();
   });
 
   it("refuses a time in the past or too far off", async () => {

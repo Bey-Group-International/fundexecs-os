@@ -102,7 +102,7 @@ export interface StaleMeetingSweepStats {
 }
 
 const SELECT =
-  "id, title, host_id, organization_id, deal_id, attendees, status, started_at, ended_at, scheduled_at, created_at";
+  "id, room_code, title, host_id, organization_id, deal_id, attendees, status, started_at, ended_at, scheduled_at, created_at";
 
 type Candidate = ReportableMeeting & { scheduled_at: string | null; created_at: string };
 
@@ -295,11 +295,26 @@ export async function runStaleMeetingSweep(
             await closeMeeting(supabase, { meeting: row, endedAt, firstJoinedAt: activity.firstJoinedAt });
             stats.closed += 1;
             break;
+          case "empty":
+            // The model read the whole transcript and answered with no summary.
+            // That is a property of the transcript, not of the minute, so asking
+            // again next hour gets the same nothing, and because the sweep walks
+            // oldest-first and spends one report a pass, it would be asked FIRST
+            // every hour, ahead of every newer meeting waiting behind it. Filed as
+            // a report that could not be summarised and the meeting closed; the
+            // host can regenerate it from the report page, which is a decision a
+            // person should make about it, not a loop.
+            reports += 1;
+            await writeUnsummarisedReport(supabase, { meetingId: row.id, transcript: outcome.transcript ?? "", reason: "unusable" });
+            await closeMeeting(supabase, { meeting: row, endedAt, firstJoinedAt: activity.firstJoinedAt });
+            stats.closed += 1;
+            console.warn("[stale-meeting-sweep] model returned no summary; filed as unsummarised", { meetingId: logId(row.id) });
+            break;
           default:
-            // "empty", "save_failed" or "refused": the model was asked (or
-            // would have been) and nothing usable came back. Left open for the
-            // next pass; the budget is spent regardless, so one bad meeting
-            // cannot burn through it.
+            // "save_failed" or "refused": the write or the credit gate failed,
+            // which may well pass next time. Left open for the next pass; the
+            // budget is spent regardless, so one bad meeting cannot burn
+            // through it.
             reports += 1;
             stats.failed += 1;
             console.error("[stale-meeting-sweep] report not written", { meetingId: logId(row.id), outcome: outcome.kind });

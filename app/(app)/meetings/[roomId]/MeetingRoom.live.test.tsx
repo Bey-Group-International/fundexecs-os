@@ -120,7 +120,9 @@ const mockMaskDriver = {
   callbacks: null as null | { onSlowFrames: (consecutive: number) => void },
   created: 0,
   destroyed: 0,
-  reset() { this.callbacks = null; this.created = 0; this.destroyed = 0; },
+  /** Every `setLite` the room made, in order: true is "simplify", false is "put the full effect back". */
+  lite: [] as boolean[],
+  reset() { this.callbacks = null; this.created = 0; this.destroyed = 0; this.lite = []; },
 };
 jest.mock("@/lib/meetings/mask-driver", () => ({
   MaskDriver: {
@@ -136,6 +138,7 @@ jest.mock("@/lib/meetings/mask-driver", () => ({
         phase: { phase: "main", reason: "test" },
         setEffect: () => {},
         setPaused: () => {},
+        setLite: (on: boolean) => { mockMaskDriver.lite.push(on); },
         replaceSource: async () => true,
         destroy: () => { mockMaskDriver.destroyed += 1; },
       };
@@ -144,7 +147,7 @@ jest.mock("@/lib/meetings/mask-driver", () => ({
 }));
 
 import { MeetingRoom } from "./MeetingRoom";
-import { BACKGROUND_PREF_KEY, SLOW_FRAME_RUN } from "@/lib/meetings/backgrounds";
+import { BACKGROUND_PREF_KEY, SLOW_FRAME_RUN, liteRetryDelayMs } from "@/lib/meetings/backgrounds";
 import { REANNOUNCE_CADENCE_MS, REANNOUNCE_STEPS_MS } from "@/lib/meetings/connection";
 
 const ROOM = "abc-defg-hi";
@@ -1840,35 +1843,85 @@ describe("what the recogniser is handed on Edge", () => {
   });
 });
 
-describe("a background the room suspends", () => {
+describe("a background the room simplifies", () => {
   /**
    * The suspension paths used to go through applyBackground like any pick and
    * overwrite the stored choice with "none": one slow-machine moment, described
    * to the member as the effect being "paused", silently erased their standing
    * preference — and the member who always joins wearing a blur joined their
    * next call broadcasting the room the blur exists to hide.
+   *
+   * It is no longer given up at all. The room keeps the effect in its simplest
+   * form, out of focus and with nothing segmented, so it stays private on a
+   * machine that cannot keep up, and puts the full one back by itself.
    */
-  it("pauses the effect without erasing the remembered choice", async () => {
+  async function enterWithRememberedBlur() {
     mockMaskDriver.reset();
     window.localStorage.setItem(BACKGROUND_PREF_KEY, "blur:heavy");
     await enterCall();
     await flush(500, 5);
-
     // The remembered blur was carried into the call.
     expect(mockMaskDriver.created).toBe(1);
+  }
 
-    // The machine cannot keep up; the pipeline reports a sustained slow run
-    // and the room takes the effect down…
+  const reportSlowRun = async () => {
     await act(async () => {
       mockMaskDriver.callbacks?.onSlowFrames(SLOW_FRAME_RUN);
       await Promise.resolve();
     });
     await flush(200, 3);
-    expect(mockMaskDriver.destroyed).toBe(1);
+  };
 
-    // …and the CHOICE survives for the next call. A suspension is the room
+  it("simplifies the effect instead of giving it up, and keeps the remembered choice", async () => {
+    await enterWithRememberedBlur();
+    await reportSlowRun();
+
+    // The room stays out of focus: the driver is kept, not destroyed, and told to
+    // simplify. Destroying it put the camera out as it is, room and all.
+    expect(mockMaskDriver.destroyed).toBe(0);
+    expect(mockMaskDriver.lite).toEqual([true]);
+    // And the CHOICE survives for the next call. A simplification is the room
     // protecting itself, not the member changing their mind.
     expect(window.localStorage.getItem(BACKGROUND_PREF_KEY)).toBe("blur:heavy");
+    // The member is told what everybody else sees, and that it will come back.
+    expect(screen.getAllByText(/Background effect simplified/).length).toBeGreaterThan(0);
+    expect(screen.getAllByText(/come back on its own/).length).toBeGreaterThan(0);
+  });
+
+  it("puts the full effect back by itself after a while, with no button pressed", async () => {
+    await enterWithRememberedBlur();
+    await reportSlowRun();
+    expect(mockMaskDriver.lite).toEqual([true]);
+
+    await flush(liteRetryDelayMs(0)! + 1_000, 6);
+    expect(mockMaskDriver.lite).toEqual([true, false]);
+    expect(screen.queryByText(/Background effect simplified/)).not.toBeInTheDocument();
+    expect(mockMaskDriver.destroyed).toBe(0);
+  });
+
+  it("waits longer each time the machine proves it cannot keep up", async () => {
+    await enterWithRememberedBlur();
+    await reportSlowRun();
+    await flush(liteRetryDelayMs(0)! + 1_000, 6);
+    expect(mockMaskDriver.lite).toEqual([true, false]);
+
+    // It trips again. The second wait is twice the first, so a full retry before
+    // the first delay has passed again must not have happened.
+    await reportSlowRun();
+    expect(mockMaskDriver.lite).toEqual([true, false, true]);
+    await flush(liteRetryDelayMs(0)! + 1_000, 6);
+    expect(mockMaskDriver.lite).toEqual([true, false, true]);
+    await flush(liteRetryDelayMs(1)!, 6);
+    expect(mockMaskDriver.lite).toEqual([true, false, true, false]);
+  });
+
+  it("lets the member bring it back at once", async () => {
+    await enterWithRememberedBlur();
+    await reportSlowRun();
+    const user = userEvent.setup({ advanceTimers: jest.advanceTimersByTime });
+    await user.click(screen.getAllByRole("button", { name: "Turn it back on" })[0]);
+    expect(mockMaskDriver.lite).toEqual([true, false]);
+    expect(screen.queryByText(/Background effect simplified/)).not.toBeInTheDocument();
   });
 });
 

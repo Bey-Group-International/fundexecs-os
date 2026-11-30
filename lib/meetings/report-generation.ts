@@ -43,6 +43,24 @@ export function isFreshReport(createdAt: string | null | undefined, now: number 
   return now - ms >= 0 && now - ms < REPORT_FRESH_MS;
 }
 
+/**
+ * Whether a stored report is one a repeat request may be answered with.
+ *
+ * A report row with no summary is what a FAILED model call leaves behind: the
+ * route writes it so the meeting can close and the sweep has something to find,
+ * and then reports the failure. Answering a retry with that row, which is what
+ * the freshness shortcut did for two minutes, handed the host a blank report
+ * with a 200 and no way to ask again. A report left blank ON PURPOSE (a silent or
+ * unusable transcript) carries its reason and is settled; one with a summary is
+ * real. Anything else is a failure to be retried.
+ */
+export function reportIsSettled(analysis: unknown): boolean {
+  if (!analysis || typeof analysis !== "object") return false;
+  const blob = analysis as Record<string, unknown>;
+  const summary = typeof blob.summary === "string" ? blob.summary.trim() : "";
+  return summary.length > 0 || unsummarisedReason(blob) !== null;
+}
+
 // ── A report with nothing in it, on purpose ─────────────────────────────────
 
 /**

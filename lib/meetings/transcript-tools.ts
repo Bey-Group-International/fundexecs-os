@@ -13,6 +13,7 @@
 
 import type { CueRow, TranscriptCue } from "@/lib/meetings/transcript-cues";
 import { parseTranscript } from "@/lib/meetings/transcript-view";
+import { formatTranscriptLine } from "@/lib/meetings/speaker-attribution";
 
 export const SPEAKER_NAME_MAX = 80;
 export const LINE_TEXT_MAX = 4_000;
@@ -97,6 +98,66 @@ export function applyOverlay<T extends OverlayRow>(rows: readonly T[], overlay: 
     }
     return out;
   });
+}
+
+/** A stored line as the report model reads it, with the id the overlay is keyed on. */
+export type OverlayableLine = OverlayRow & {
+  speaker: string | null;
+  confidence?: number | null;
+  overlapped?: boolean | null;
+};
+
+/**
+ * The overlay applied to the transcript TEXT a report is written from.
+ *
+ * A report read the raw rows, so a host who had renamed "Speaker 2" to "Dana",
+ * or fixed a misheard figure, regenerated and got a summary and action items
+ * that still said Speaker 2 and the wrong number. The panel, the exports and
+ * the clip page all showed the corrected transcript; the one thing that does the
+ * most with it did not.
+ *
+ * Applied to the finished text, after the posted and stored copies have been
+ * merged, never to the rows going into the merge: the merge anchors on lines
+ * that are IDENTICAL in both copies, and renaming one side would leave nothing
+ * to anchor on.
+ *
+ * Names go through `renameInText`, which matches whole labels at the start of a
+ * line. Corrections and per-line speakers are keyed on a row id the text does
+ * not carry, so a corrected line is swapped in by what it said, and only where
+ * that rendering belongs to exactly one stored row: "Yes." said four times must
+ * not have all four rewritten because one was fixed. An ambiguous line is left
+ * as heard, which is the safe direction.
+ */
+export function overlayTranscriptText(
+  text: string,
+  rows: readonly OverlayableLine[],
+  overlay: TranscriptOverlay,
+): string {
+  if (!text) return text;
+  const { names, edits, lineSpeakers } = overlay;
+  if (!names.size && !edits.size && !lineSpeakers.size) return text;
+
+  let out = text;
+  if (edits.size || lineSpeakers.size) {
+    const render = (r: { speaker: string | null; text: string; confidence?: number | null; overlapped?: boolean | null }) =>
+      formatTranscriptLine({
+        speaker: r.speaker ?? "",
+        text: r.text,
+        confidence: r.confidence ?? 1,
+        overlapped: r.overlapped ?? false,
+      });
+    const shown = applyOverlay(rows, overlay);
+    const uses = new Map<string, number>();
+    for (const r of rows) uses.set(render(r), (uses.get(render(r)) ?? 0) + 1);
+    const swap = new Map<string, string>();
+    rows.forEach((r, i) => {
+      const before = render(r);
+      const after = render({ ...r, speaker: shown[i].speaker ?? null, text: shown[i].text });
+      if (before !== after && uses.get(before) === 1) swap.set(before, after);
+    });
+    if (swap.size) out = out.split("\n").map((line) => swap.get(line) ?? line).join("\n");
+  }
+  return renameInText(out, names);
 }
 
 /**

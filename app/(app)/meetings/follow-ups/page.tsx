@@ -3,11 +3,15 @@ import { redirect } from "next/navigation";
 import { getSessionContext } from "@/lib/auth";
 import { createServerClient } from "@/lib/supabase/server";
 import { followUpQueue, type QueueMeeting, type QueueTask } from "@/lib/meetings/follow-up-loop";
+import { repliesSince } from "@/lib/meetings/follow-up-sends.server";
 
 export const dynamic = "force-dynamic";
 
 /** How far back the dashboard looks: older follow-ups are history, not a to-do. */
 const WINDOW_DAYS = 60;
+
+/** How many meetings' inboxes are read for replies on one load. The page is a list, not a sweep. */
+const REPLY_CHECK_MEETINGS = 25;
 
 type Db = { from: (table: string) => any };
 
@@ -23,7 +27,7 @@ export default async function FollowUpsPage() {
 
   const supabase = (await createServerClient()) as unknown as Db;
   const since = new Date(Date.now() - WINDOW_DAYS * 86_400_000).toISOString();
-  const { data: meetingRows } = await supabase
+  const { data: meetingRows, error: meetingsError } = await supabase
     .from("live_meetings")
     .select("id, title, room_code, ended_at, followup_status")
     .eq("host_id", ctx.userId)
@@ -50,7 +54,11 @@ export default async function FollowUpsPage() {
           .not("due_at", "is", null)
           .limit(500),
       ])
-    : [{ data: [] }, { data: [] }];
+    : [{ data: [], error: null }, { data: [], error: null }];
+  // A failed read is not an empty list. Without this a policy error or a missing
+  // table rendered "You're all caught up", which is the one thing this page must
+  // never say when it simply could not look.
+  const loadFailed = Boolean(meetingsError) || Boolean((sendsRes as { error?: unknown }).error) || Boolean((tasksRes as { error?: unknown }).error);
 
   const taskRows = ((tasksRes as { data: unknown[] | null }).data ?? []) as Array<Omit<QueueTask, "assignee"> & { assigned_to: string }>;
   const people = new Map<string, string>();
@@ -66,7 +74,24 @@ export default async function FollowUpsPage() {
     taskRows.map((t) => ({ ...t, assignee: people.get(t.assigned_to) ?? null })),
     Date.now(),
   );
-  const nothing = !queue.notSent.length && !queue.awaiting.length && !queue.scheduled.length && !queue.overdue.length;
+
+  // `replied_at` is only filled when somebody opens a report or the nudge sweep
+  // gets to a row, so a person who answered days ago was still listed as "waiting
+  // on a reply". The inbox is read for the people this page is about to name.
+  const awaitingByMeeting = new Map<string, Map<string, string>>();
+  for (const a of queue.awaiting) {
+    const known = awaitingByMeeting.get(a.meeting.id) ?? new Map<string, string>();
+    known.set(a.email.toLowerCase(), a.sentAt);
+    awaitingByMeeting.set(a.meeting.id, known);
+  }
+  const replied = new Set<string>();
+  await Promise.all(
+    [...awaitingByMeeting.entries()].slice(0, REPLY_CHECK_MEETINGS).map(async ([meetingId, sentAt]) => {
+      for (const email of (await repliesSince(supabase, meetingId, sentAt)).keys()) replied.add(`${meetingId}:${email}`);
+    }),
+  );
+  const awaiting = queue.awaiting.filter((a) => !replied.has(`${a.meeting.id}:${a.email.toLowerCase()}`));
+  const nothing = !queue.notSent.length && !awaiting.length && !queue.scheduled.length && !queue.overdue.length;
   const report = (m: QueueMeeting | null) => (m?.room_code ? `/meetings/${m.room_code}/report#follow-up` : "/meetings");
   const when = (iso: string) => new Date(iso).toLocaleString("en-US", { month: "short", day: "numeric", hour: "numeric", minute: "2-digit", timeZone: "UTC" }) + " UTC";
 
@@ -82,7 +107,13 @@ export default async function FollowUpsPage() {
         </Link>
       </div>
 
-      {nothing && (
+      {loadFailed && (
+        <p role="alert" className="rounded-xl border border-line bg-surface-1 p-6 text-center text-sm text-fg-muted">
+          We couldn&apos;t load all of your follow-ups just now, so this list may be incomplete. Refresh to try again.
+        </p>
+      )}
+
+      {nothing && !loadFailed && (
         <p className="rounded-xl border border-line bg-surface-1 p-6 text-center text-sm text-fg-muted">
           You&apos;re all caught up — every follow-up has gone out and nothing is overdue.
         </p>
@@ -96,9 +127,9 @@ export default async function FollowUpsPage() {
         </Section>
       )}
 
-      {queue.awaiting.length > 0 && (
-        <Section title="Waiting on a reply" count={queue.awaiting.length}>
-          {queue.awaiting.map((a) => (
+      {awaiting.length > 0 && (
+        <Section title="Waiting on a reply" count={awaiting.length}>
+          {awaiting.map((a) => (
             <Row key={`${a.meeting.id}:${a.email}`} href={report(a.meeting)} title={a.name} meta={`${a.meeting.title || "Untitled meeting"} · sent ${a.days} days ago`} action="Open" />
           ))}
         </Section>

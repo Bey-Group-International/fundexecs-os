@@ -134,9 +134,15 @@ export async function GET(request: Request) {
     .order("next_run_at", { ascending: true, nullsFirst: true })
     .limit(MAX_PER_SWEEP);
 
-  if (error) return NextResponse.json({ error: error.message }, { status: 500 });
+  // This query is one job among thirty. Returning here used to end the whole
+  // route, so one failing read of `automations` also stopped every meeting
+  // reminder, follow-up, recording sweep and booking confirmation that hour, and
+  // the next hour's identical failure stopped them again. The automations are
+  // skipped and the failure is recorded below, where the health log shows it.
+  const automationsFailed = Boolean(error);
+  if (error) console.error("[cron] automations query failed", error.message);
 
-  const due = (data ?? []) as Automation[];
+  const due = (error ? [] : (data ?? [])) as Automation[];
   const results: { id: string; status: string }[] = [];
 
   // Known limitations (acceptable at hourly cadence + MAX_PER_SWEEP, revisit if
@@ -538,10 +544,16 @@ export async function GET(request: Request) {
   try {
     await recordCronRun(supabase, {
       job: "cron",
-      // A failed retention purge must not look like a healthy run.
-      status: lpAbandonedPurgeFailed ? "error" : "ok",
+      // A failed retention purge, or an automations read that failed and was
+      // stepped over so the rest could run, must not look like a healthy run.
+      status: lpAbandonedPurgeFailed || automationsFailed ? "error" : "ok",
       detail: {
         swept: due.length,
+        automationsQueryFailed: automationsFailed,
+        // Scheduled follow-ups that did not go out. Until now these were in the
+        // response body only, which nothing reads.
+        followUpsScheduledSent: followUps.scheduledSent,
+        followUpsScheduledFailed: followUps.scheduledFailed,
         scannedOrgs: radar.scannedOrgs,
         generated: radar.generated,
         escalated,

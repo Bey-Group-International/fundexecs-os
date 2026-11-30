@@ -63,35 +63,119 @@ async function sendsWithoutApproval(service: Service, orgId: string, cache: Map<
   return free;
 }
 
+/** Nudge and reply bookkeeping on a row nobody else is deciding the fate of. */
 async function mark(db: Db, id: string, patch: Record<string, unknown>) {
   await db.from("live_meeting_followup_sends").update({ ...patch, updated_at: new Date().toISOString() }).eq("id", id);
 }
 
+/**
+ * Settle a scheduled row this run has claimed.
+ *
+ * Guarded on `status = 'scheduled'`, so a row that was cancelled, or settled by
+ * another run, is never flipped back. The claim below already keeps a cancel
+ * from landing on a row in flight; this is the second half of the same promise,
+ * for the write that follows the send.
+ */
+async function settle(db: Db, id: string, patch: Record<string, unknown>) {
+  // A failure gives the claim back: `sent_at` goes null, so a row that never
+  // left is not mistaken for one that did if it is ever re-read.
+  const body = patch.status === "failed" ? { sent_at: null, ...patch } : patch;
+  await db
+    .from("live_meeting_followup_sends")
+    .update({ ...body, updated_at: new Date().toISOString() })
+    .eq("id", id)
+    .eq("status", "scheduled");
+}
+
+/**
+ * How long a claimed row may stay unsettled before it is called interrupted.
+ *
+ * A sweep that claims a row and then dies, because the function timed out or the
+ * process was recycled, leaves it `scheduled` with `sent_at` set. It is not
+ * retried — whether the mail left is unknowable from here, and a duplicate to
+ * an LP is worse than a visible failure — so it is surfaced for the host to
+ * decide. Far longer than a sweep runs (maxDuration is 300s).
+ */
+const CLAIM_STALE_MS = 30 * 60_000;
+
+/**
+ * Take the rows this run is going to send.
+ *
+ * The status column's check constraint has no "sending", and a migration cannot
+ * reach production until the migration history is repaired, so the claim is
+ * `sent_at` being set while the status is still `scheduled`. Nothing reads
+ * `sent_at` on a scheduled row: every consumer gates it on `status = 'sent'`.
+ *
+ * One statement, so two overlapping sweeps cannot both take a row: the second
+ * re-evaluates `sent_at IS NULL` after the first commits and finds it gone. The
+ * rows it returns are the only ones this run may send.
+ */
+async function claim(db: Db, ids: string[], claimedAt: string): Promise<Set<string>> {
+  if (!ids.length) return new Set();
+  const { data, error } = await db
+    .from("live_meeting_followup_sends")
+    .update({ sent_at: claimedAt, updated_at: claimedAt })
+    .in("id", ids)
+    .eq("status", "scheduled")
+    .is("sent_at", null)
+    .select("id");
+  if (error || !Array.isArray(data)) return new Set();
+  return new Set((data as Array<{ id: string }>).map((r) => r.id));
+}
+
+/** Rows a previous run claimed and never settled. Told to the host, not resent. */
+async function failInterrupted(db: Db, now: Date, stats: FollowUpSweepStats) {
+  const { data, error } = await db
+    .from("live_meeting_followup_sends")
+    .select("id")
+    .eq("status", "scheduled")
+    .not("sent_at", "is", null)
+    .lt("sent_at", new Date(now.getTime() - CLAIM_STALE_MS).toISOString())
+    .limit(MAX_SCHEDULED);
+  if (error || !Array.isArray(data)) return;
+  for (const r of data as Array<{ id: string }>) {
+    await settle(db, r.id, {
+      status: "failed",
+      error: "Interrupted before it could be confirmed. Check your Sent folder before sending it again.",
+    });
+    stats.scheduledFailed += 1;
+  }
+}
+
 async function runScheduled(service: Service, now: Date, stats: FollowUpSweepStats, gates: Map<string, boolean>) {
   const db = service as unknown as Db;
+  await failInterrupted(db, now, stats);
   const { data, error } = await db
     .from("live_meeting_followup_sends")
     .select(`${SEND_COLUMNS}, meeting_id, organization_id, created_by, subject, body`)
     .eq("status", "scheduled")
+    .is("sent_at", null)
     .lte("scheduled_for", now.toISOString())
     .order("scheduled_for", { ascending: true })
     .limit(MAX_SCHEDULED);
   if (error || !Array.isArray(data) || !data.length) return;
 
+  // Only what this run managed to claim is sent. A row cancelled, or taken by an
+  // overlapping sweep, between the select above and here is simply not ours.
+  const owned = await claim(db, (data as Row[]).map((r) => r.id), now.toISOString());
+
   // One mailbox lookup per sender, one thread record per meeting.
   const byMeeting = new Map<string, Row[]>();
-  for (const row of data as Row[]) byMeeting.set(row.meeting_id, [...(byMeeting.get(row.meeting_id) ?? []), row]);
+  for (const row of data as Row[]) {
+    if (!owned.has(row.id)) continue;
+    byMeeting.set(row.meeting_id, [...(byMeeting.get(row.meeting_id) ?? []), row]);
+  }
 
   for (const [meetingId, rows] of byMeeting) {
     const first = rows[0];
     if (!first.created_by) {
-      for (const r of rows) await mark(db, r.id, { status: "failed", error: "No sender for this scheduled follow-up." });
+      for (const r of rows) await settle(db, r.id, { status: "failed", error: "No sender for this scheduled follow-up." });
       stats.scheduledFailed += rows.length;
       continue;
     }
     if (!(await sendsWithoutApproval(service, first.organization_id, gates))) {
       for (const r of rows) {
-        await mark(db, r.id, { status: "failed", error: "Your firm now approves outbound email first. Draft it in the inbox instead." });
+        await settle(db, r.id, { status: "failed", error: "Your firm now approves outbound email first. Draft it in the inbox instead." });
       }
       stats.scheduledFailed += rows.length;
       continue;
@@ -99,7 +183,7 @@ async function runScheduled(service: Service, now: Date, stats: FollowUpSweepSta
     const mailbox = await mailboxFor(service, first.created_by, first.organization_id).catch(() => null);
     if (!mailbox || !mailbox.ok) {
       const reason = mailbox && !mailbox.ok ? mailboxProblemMessage(mailbox.problem) : "No connected mailbox to send from.";
-      for (const r of rows) await mark(db, r.id, { status: "failed", error: reason.slice(0, 300) });
+      for (const r of rows) await settle(db, r.id, { status: "failed", error: reason.slice(0, 300) });
       stats.scheduledFailed += rows.length;
       continue;
     }
@@ -119,11 +203,11 @@ async function runScheduled(service: Service, now: Date, stats: FollowUpSweepSta
       const res = results[i];
       const value = res.status === "fulfilled" ? (res.value as { ok?: boolean; detail?: string }) : null;
       if (value?.ok) {
-        await mark(db, rows[i].id, { status: "sent", sent_at: sentAt, error: null });
+        await settle(db, rows[i].id, { status: "sent", sent_at: sentAt, error: null });
         stats.scheduledSent += 1;
       } else {
         const why = value?.detail ?? (res.status === "rejected" ? String(res.reason) : "Not delivered");
-        await mark(db, rows[i].id, { status: "failed", error: why.slice(0, 300) });
+        await settle(db, rows[i].id, { status: "failed", error: why.slice(0, 300) });
         stats.scheduledFailed += 1;
       }
     }

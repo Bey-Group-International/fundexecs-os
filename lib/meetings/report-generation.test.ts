@@ -7,9 +7,11 @@
 import { NOISE_NOTE } from "@/lib/meetings/transcript-quality";
 import {
   REPORT_FRESH_MS,
+  UNSUMMARISED_KEY,
   STALE_MEETING_MS,
   isAbandonedMeeting,
   isFreshReport,
+  reportIsSettled,
   lastActivityAt,
   participantNamesForReport,
   speakerNames,
@@ -190,5 +192,21 @@ describe("summaryAlreadySent", () => {
   it("sends when nothing was ever recorded, or the record is unreadable", () => {
     expect(summaryAlreadySent({ sentAt: null })).toBe(false);
     expect(summaryAlreadySent({ sentAt: "garbage" })).toBe(false);
+  });
+});
+
+describe("reportIsSettled", () => {
+  it("is true for a report with a summary", () => {
+    expect(reportIsSettled({ summary: "We agreed to close." })).toBe(true);
+  });
+  it("is true for one left blank on purpose, which carries its reason", () => {
+    expect(reportIsSettled({ summary: "", [UNSUMMARISED_KEY]: "silent" })).toBe(true);
+  });
+  it("is false for the blank row a failed model call leaves behind", () => {
+    expect(reportIsSettled({ summary: "", key_points: [], action_items: [] })).toBe(false);
+    expect(reportIsSettled({ summary: "   " })).toBe(false);
+  });
+  it("is false for nothing at all", () => {
+    for (const v of [null, undefined, "x", 3]) expect(reportIsSettled(v)).toBe(false);
   });
 });

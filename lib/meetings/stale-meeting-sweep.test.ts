@@ -162,7 +162,8 @@ describe("a meeting with a transcript", () => {
 
   it("charges a failed model call to the budget too, and leaves the meeting open", async () => {
     const spy = jest.spyOn(console, "error").mockImplementation(() => {});
-    generateReportFromStoredTranscript.mockResolvedValue({ kind: "empty" });
+    // A failed write may pass next time, so the meeting is left for the next pass.
+    generateReportFromStoredTranscript.mockResolvedValue({ kind: "save_failed", error: "insert returned nothing" });
     const w = world({
       meetings: [meeting({ id: "m1" }), meeting({ id: "m2" })],
       transcripts: { m1: [{ ts: ago(5 * H) }], m2: [{ ts: ago(5 * H) }] },
@@ -172,6 +173,28 @@ describe("a meeting with a transcript", () => {
     expect(stats).toMatchObject({ failed: 1, deferred: 1, reported: 0 });
     expect(closeMeeting).not.toHaveBeenCalled();
     spy.mockRestore();
+  });
+});
+
+describe("a model that answers with no summary", () => {
+  // The answer is a property of the transcript, not of the hour. Left open, it
+  // was asked first every pass, ahead of every newer meeting behind it.
+  it("is filed as one that could not be summarised and closed, not retried every hour", async () => {
+    const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+    generateReportFromStoredTranscript.mockResolvedValue({ kind: "empty", transcript: "Ana: hello" });
+    const w = world({
+      meetings: [meeting({ id: "m1" }), meeting({ id: "m2" })],
+      transcripts: { m1: [{ ts: ago(5 * H) }], m2: [{ ts: ago(5 * H) }] },
+    });
+    const stats = await sweep(w);
+    expect(writeUnsummarisedReport).toHaveBeenCalledWith(expect.anything(), { meetingId: "m1", transcript: "Ana: hello", reason: "unusable" });
+    expect(closeMeeting).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ meeting: expect.objectContaining({ id: "m1" }) }));
+    expect(stats).toMatchObject({ closed: 1, failed: 0 });
+    // It still cost the pass's one model call, so the next meeting waits its turn
+    // rather than running a second call the same hour.
+    expect(generateReportFromStoredTranscript).toHaveBeenCalledTimes(1);
+    expect(stats.deferred).toBe(1);
+    warn.mockRestore();
   });
 });
 

@@ -63,6 +63,12 @@ export async function PATCH(req: Request, { params }: { params: Promise<{ id: st
     status: payload.done ? "completed" : "pending",
   });
   if (!result.ok) return NextResponse.json({ error: "The item could not be updated." }, { status: 500 });
+  // The caller's own client is subject to row-level security, which can filter
+  // the update down to no rows without any error. Answering ok for that showed
+  // the item ticked until the page was reloaded, when it quietly came back.
+  if (result.matched === false) {
+    return NextResponse.json({ error: "You don't have permission to change this item." }, { status: 403 });
+  }
 
   return NextResponse.json({ ok: true, done: payload.done });
 }

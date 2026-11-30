@@ -548,4 +548,69 @@ describe("MaskDriver", () => {
     expect(reports).toEqual([stats]);
     driver.destroy();
   });
+
+  describe("the simplified effect", () => {
+    it("tells the worker, once, and again when it is lifted", async () => {
+      const h = await build();
+      const before = h.worker().sent.length;
+      h.driver.setLite(true);
+      h.driver.setLite(true);
+      h.driver.setLite(false);
+      h.driver.setLite(false);
+      expect(h.worker().sent.slice(before)).toEqual([
+        { kind: "lite", on: true },
+        { kind: "lite", on: false },
+      ]);
+      h.driver.destroy();
+    });
+
+    it("says nothing once the driver is gone", async () => {
+      const h = await build();
+      const worker = h.worker();
+      h.driver.destroy();
+      const before = worker.sent.length;
+      h.driver.setLite(true);
+      expect(worker.sent).toHaveLength(before);
+    });
+  });
+
+  describe("a tab that is not showing", () => {
+    // `requestAnimationFrame` stops in a hidden tab, so a loop driven only by it
+    // froze the member's video for everyone else for as long as they were away.
+    const setHidden = (hidden: boolean) => {
+      Object.defineProperty(document, "hidden", { configurable: true, get: () => hidden });
+      document.dispatchEvent(new Event("visibilitychange"));
+    };
+    afterEach(() => { delete (document as unknown as { hidden?: boolean }).hidden; });
+
+    it("keeps compositing on a timer while hidden, and goes back to animation frames when shown", async () => {
+      const raf = window.requestAnimationFrame as jest.Mock;
+      const caf = window.cancelAnimationFrame as jest.Mock;
+      const h = await build();
+      await flush();
+      const rafBefore = raf.mock.calls.length;
+      const timersBefore = jest.getTimerCount();
+
+      setHidden(true);
+      expect(caf).toHaveBeenCalled();
+      expect(jest.getTimerCount()).toBeGreaterThan(timersBefore);
+      // Not another animation frame: it would never fire.
+      expect(raf.mock.calls.length).toBe(rafBefore);
+
+      setHidden(false);
+      expect(raf.mock.calls.length).toBeGreaterThan(rafBefore);
+      h.driver.destroy();
+    });
+
+    it("stops listening when the driver is destroyed", async () => {
+      const raf = window.requestAnimationFrame as jest.Mock;
+      const h = await build();
+      await flush();
+      h.driver.destroy();
+      const rafAfterDestroy = raf.mock.calls.length;
+      setHidden(true);
+      setHidden(false);
+      expect(raf.mock.calls.length).toBe(rafAfterDestroy);
+    });
+  });
 });

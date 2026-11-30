@@ -1110,3 +1110,92 @@ describe("a mask with no spots in it", () => {
     expect(mask[24 * WIDTH + 32]).toBe(0);
   });
 });
+
+describe("recompose: a frame drawn over the last mask", () => {
+  const draw = (rec: Recorder, since: number) => rec.calls.slice(since);
+
+  function composed() {
+    const rec = recorder();
+    const c = MaskCompositor.create(rec.factory, 64, 48)!;
+    c.setEffect({ kind: "template", id: "neural" });
+    c.compose(frame(64, 48), confidenceAt(c.grid.width, c.grid.height, () => SOLID));
+    return { rec, c };
+  }
+
+  it("has nothing to draw over before the first segmented frame", () => {
+    const rec = recorder();
+    const c = MaskCompositor.create(rec.factory, 64, 48)!;
+    const before = rec.calls.length;
+    expect(c.recompose(frame(64, 48))).toBe(false);
+    // And it drew nothing at all, so the caller's fallback starts from a clean surface.
+    expect(draw(rec, before)).toEqual([]);
+  });
+
+  it("draws the new camera frame through the mask the last segmented frame left", () => {
+    const { rec, c } = composed();
+    const before = rec.calls.length;
+    const next = { source: "camera-2" as unknown as CanvasImageSource, width: 64, height: 48 };
+    expect(c.recompose(next)).toBe(true);
+    const calls = draw(rec, before);
+    // The NEW frame goes on the scratch surface, and the stored mask is what it is masked with.
+    const scratch = calls.filter((call) => call.surface === "scratch");
+    expect(scratch.some((call) => call.op === "drawImage" && call.args[0] === "camera-2")).toBe(true);
+    expect(scratch.some((call) => call.op === "composite" && call.args[0] === "destination-in")).toBe(true);
+    expect(scratch.some((call) => call.op === "drawImage" && call.args[0] === "feathered")).toBe(true);
+    // And the person lands on the output, over the background.
+    expect(calls.some((call) => call.surface === "output" && call.op === "drawImage" && call.args[0] === "scratch")).toBe(true);
+  });
+
+  it("does not run the segmentation chain again", () => {
+    const { rec, c } = composed();
+    const masksBefore = rec.masks.length;
+    c.recompose(frame(64, 48));
+    expect(rec.masks.length).toBe(masksBefore);
+    // Nothing is written to the mask or the feathered surface: they are read only.
+    expect(rec.ops("mask").filter((op) => op === "putImageData").length).toBe(masksBefore);
+  });
+
+  it("draws the same way a freshly segmented frame does", () => {
+    const { rec, c } = composed();
+    const start = rec.calls.length;
+    c.recompose(frame(64, 48));
+    const recomposed = draw(rec, start).map((call) => `${call.surface}:${call.op}`);
+    // A second full compose, once the painted template is cached, as the first
+    // one pays to build it and the recompose never does.
+    const rec2 = recorder();
+    const c2 = MaskCompositor.create(rec2.factory, 64, 48)!;
+    c2.setEffect({ kind: "template", id: "neural" });
+    const mask = confidenceAt(c2.grid.width, c2.grid.height, () => SOLID);
+    c2.compose(frame(64, 48), mask);
+    const before = rec2.calls.length;
+    c2.compose(frame(64, 48), mask);
+    const full = rec2.calls.slice(before).map((call) => `${call.surface}:${call.op}`);
+    // The recomposed draw is the tail of the full one: same background, same masking.
+    expect(full.join(",").endsWith(recomposed.join(","))).toBe(true);
+    expect(recomposed.length).toBeGreaterThan(0);
+  });
+
+  it("has no mask to reuse after a reset, so the caller segments", () => {
+    const { c } = composed();
+    c.reset();
+    expect(c.recompose(frame(64, 48))).toBe(false);
+  });
+
+  it("refuses a camera that changed shape, whose mask was measured at the old size", () => {
+    const { c } = composed();
+    expect(c.recompose(frame(96, 72))).toBe(false);
+  });
+
+  it("has no mask after the camera is followed to a new size either", () => {
+    const { c } = composed();
+    c.prepareSegmentInput(frame(96, 72));
+    expect(c.recompose(frame(96, 72))).toBe(false);
+  });
+
+  it("works again once a frame has been segmented at the new size", () => {
+    const { c } = composed();
+    c.prepareSegmentInput(frame(96, 72));
+    c.compose(frame(96, 72), confidenceAt(c.grid.width, c.grid.height, () => SOLID));
+    expect(c.recompose(frame(96, 72))).toBe(true);
+  });
+});

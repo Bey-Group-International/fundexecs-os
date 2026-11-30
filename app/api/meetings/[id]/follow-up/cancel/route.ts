@@ -15,9 +15,16 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
     .from("live_meeting_followup_sends")
     .update({ status: "cancelled", updated_at: new Date().toISOString() })
     .eq("meeting_id", id)
-    .eq("status", "scheduled");
+    .eq("status", "scheduled")
+    // A row the sweep has claimed has `sent_at` set and is being sent right now.
+    // Cancelling it would only change what the delivery list says about an email
+    // that is already on its way, so it is left alone and reported as `sending`.
+    .is("sent_at", null);
   if (ids) q = q.in("id", ids);
   const { data, error } = await q.select("id");
   if (error) return NextResponse.json({ error: "Couldn't cancel the scheduled follow-up." }, { status: 500 });
-  return NextResponse.json({ cancelled: (data ?? []).length });
+  const cancelled = (data ?? []).length;
+  // Said plainly so the panel does not report success for what was not stopped.
+  const asked = ids ? ids.length : null;
+  return NextResponse.json({ cancelled, ...(asked !== null && cancelled < asked ? { notCancelled: asked - cancelled } : {}) });
 }

@@ -72,3 +72,17 @@ it("404s a task that is not this meeting's", async () => {
 it("400s a malformed request", async () => {
   expect((await PATCH(patch({ taskId: "t1" }), params)).status).toBe(400);
 });
+
+it("says so when row-level security let the update through to nothing", async () => {
+  // `ok` with no row changed: a viewer's update filtered to zero rows. It used
+  // to answer 200, and the item came back unticked on the next load.
+  updateTeamTaskStatus.mockResolvedValue({ ok: true, matched: false });
+  const res = await PATCH(patch({ taskId: "t1", done: true }), params);
+  expect(res.status).toBe(403);
+  expect(((await res.json()) as { error: string }).error).toMatch(/permission/i);
+});
+
+it("still answers ok when a row was changed", async () => {
+  updateTeamTaskStatus.mockResolvedValue({ ok: true, matched: true });
+  expect((await PATCH(patch({ taskId: "t1", done: true }), params)).status).toBe(200);
+});

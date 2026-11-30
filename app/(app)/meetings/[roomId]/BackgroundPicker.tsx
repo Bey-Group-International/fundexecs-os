@@ -95,6 +95,17 @@ export function BackgroundPicker({
   const [busy, setBusy] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
 
+  // Opening the picker is the earliest sign the member may want an effect, and
+  // the segmenter is twelve megabytes plus a model compile. It used to start only
+  // when a background was CHOSEN, and for that whole time the member's room went
+  // out of focus, face included, on every screen in the call. Starting here puts
+  // the time they spend deciding to use. Not when unavailable, where there is
+  // nothing to load; and never on a device that has said it cannot.
+  useEffect(() => {
+    if (unavailable) return;
+    void import("@/lib/meetings/background-processor").then((m) => m.preloadSegmenter()).catch(() => {});
+  }, [unavailable]);
+
   const refresh = useCallback(async () => {
     const rows = await listBackgrounds();
     setCustom(rows);

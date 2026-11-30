@@ -37,6 +37,9 @@ import { parseActionItem } from "@/lib/meetings/action-items";
 import { loadOrgDirectory } from "@/lib/meetings/directory.server";
 import { loadReportRoles } from "@/lib/meetings/report-roles.server";
 import { loadPresentPeople } from "@/lib/meetings/recipients.server";
+import { recordMeetingOnTimelines } from "@/lib/meetings/crm-activity.server";
+import { overlayTranscriptText } from "@/lib/meetings/transcript-tools";
+import { loadOverlay } from "@/lib/meetings/transcript-tools.server";
 import { CORRECTION_KEY } from "@/lib/meetings/report-versions";
 import {
   participantNamesForReport,
@@ -61,6 +64,56 @@ export interface ReportableMeeting {
   status: string | null;
   started_at: string | null;
   ended_at: string | null;
+  /** For the report link on the CRM timeline entry. Without it the entry has no link. */
+  room_code?: string | null;
+  scheduled_at?: string | null;
+}
+
+/**
+ * File the meeting on the CRM record of everyone in it who is a contact.
+ *
+ * This lived only in the first-report route, so a report produced any other way
+ * (a regenerate, the retry of a failed report, the sweep that closes a meeting
+ * nobody ended) left no timeline entry at all, and the migration that made the
+ * entry idempotent says a regenerate "corrects" it, which it never could. The
+ * entry is upserted on (organisation, contact, meeting), so writing it from every
+ * path leaves one row that carries the newest report.
+ */
+async function recordOnTimelines(
+  supabase: Client,
+  meeting: ReportableMeeting,
+  input: {
+    hostEmail: string | null;
+    endedAt: string | null;
+    startedAt: string | null;
+    report: { summary: string | null; decisions: readonly string[] } | null;
+  },
+): Promise<void> {
+  if (!meeting.organization_id || !input.endedAt) return;
+  const seconds = meetingDurationSeconds({ startedAt: input.startedAt, endedAt: input.endedAt });
+  // The writer never throws by its own contract, and this is the second lock on
+  // the same door: a timeline entry that cannot be filed must not cost the host
+  // the report they have just waited for.
+  try {
+    await recordMeetingOnTimelines(supabase as never, {
+      meeting: {
+        id: meeting.id,
+        organizationId: meeting.organization_id,
+        roomCode: meeting.room_code ?? null,
+        title: meeting.title,
+        startedAt: input.startedAt,
+        scheduledAt: meeting.scheduled_at ?? null,
+        attendees: meeting.attendees,
+        hostEmail: input.hostEmail,
+      },
+      actorId: meeting.host_id,
+      endedAt: input.endedAt,
+      durationMinutes: seconds === null ? null : Math.max(1, Math.round(seconds / 60)),
+      report: input.report,
+    });
+  } catch (err) {
+    console.error("[report-generation] could not file the meeting on the CRM timeline", err);
+  }
 }
 
 /** Every row the call wrote, oldest first, or none when the read failed. */
@@ -69,7 +122,7 @@ export async function readStoredTranscriptRows(supabase: Client, meetingId: stri
     const rows = await readAllTranscriptRows((from, to) =>
       supabase
         .from("live_meeting_transcripts")
-        .select("speaker, text, ts, confidence, overlapped")
+        .select("id, speaker, text, ts, confidence, overlapped")
         .eq("meeting_id", meetingId)
         .order("ts", { ascending: true })
         .order("id", { ascending: true })
@@ -183,8 +236,8 @@ export type StoredReportOutcome =
    * readable report with a blank one is the thing a regenerate must never do.
    */
   | { kind: "unsummarised"; reason: UnsummarisedReason; written: boolean; transcript: string }
-  /** The model answered with nothing; nothing was written. */
-  | { kind: "empty" }
+  /** The model answered with nothing; nothing was written. `transcript` is the one it was given. */
+  | { kind: "empty"; transcript?: string }
   | { kind: "save_failed"; error: string }
   | {
       kind: "written";
@@ -264,7 +317,15 @@ export async function generateReportFromStoredTranscript(
     const hasSummary = Boolean(normalizeNoteText(existing?.summary));
     if (!hasSummary) {
       await writeUnsummarisedReport(supabase, { meetingId: meeting.id, transcript, reason });
-      if (open) await close();
+      const closedHere = open ? await close() : null;
+      // The meeting happened, and the record should say so even with nothing to
+      // summarise: the first-report route does the same for the same outcome.
+      await recordOnTimelines(supabase, meeting, {
+        hostEmail: input.hostEmail,
+        endedAt: closedHere?.endedAt ?? meeting.ended_at ?? endedAt,
+        startedAt: closedHere?.startedAt ?? meeting.started_at ?? firstSpokenAt,
+        report: null,
+      });
     }
     return { kind: "unsummarised", reason, written: !hasSummary, transcript };
   }
@@ -274,23 +335,32 @@ export async function generateReportFromStoredTranscript(
     if (!gate.ok) return { kind: "refused", status: gate.status, error: gate.error };
   }
 
-  const note = qualityPreamble(quality);
-  const readable = transcriptForModel(transcript);
-  const modelTranscript = note ? `${note}\n${readable}` : readable;
   const correction = input.correction || null;
   const previousAnalysis = (existing?.analysis ?? null) as Record<string, unknown> | null;
 
   // The chat is read here, after every early return, so a meeting that is not
   // going to the model never pays for the read.
-  const [chat, brief, notetaker] = await Promise.all([
+  const [chat, brief, notetaker, overlay] = await Promise.all([
     loadChatForReport(supabase, meeting.id),
     loadMeetingBrief(supabase, meeting.id),
     loadNotetakerForReport(supabase as never, meeting),
+    // Speaker names and line corrections the host has made. Soft: empty when
+    // there are none, or when the tables are not there yet.
+    loadOverlay(supabase as never, meeting.id),
   ]);
+
+  // What the model READS has the host's names and corrections on it; what is
+  // STORED does not. `full_transcript` is the record of what was heard, and the
+  // next regenerate merges against it line by line, so renaming it would leave
+  // nothing for the merge to anchor on.
+  const shownTranscript = overlayTranscriptText(transcript, storedRows, overlay);
+  const note = qualityPreamble(quality);
+  const readable = transcriptForModel(shownTranscript);
+  const modelTranscript = note ? `${note}\n${readable}` : readable;
 
   let analysis = await generateMeetingReport(input.client, input.model, {
     title: meeting.title ?? "Untitled",
-    participants: participantNamesForReport({ host: roles.host, present, transcript }),
+    participants: participantNamesForReport({ host: roles.host, present, transcript: shownTranscript }),
     transcript: applyGlossary(modelTranscript, notetaker.glossary),
     chat,
     brief,
@@ -312,7 +382,7 @@ export async function generateReportFromStoredTranscript(
       : null,
   });
 
-  if (!normalizeNoteText(analysis.summary)) return { kind: "empty" };
+  if (!normalizeNoteText(analysis.summary)) return { kind: "empty", transcript };
 
   // Kept with the version it produced, so the history can say why it exists —
   // and dropped when there was none, so a plain re-read never inherits one.
@@ -367,6 +437,14 @@ export async function generateReportFromStoredTranscript(
   if (statusError) {
     console.error("[report-generation] follow-up status not updated", statusError.message);
   }
+
+  // After the meeting is closed, because the entry carries its end and duration.
+  await recordOnTimelines(supabase, meeting, {
+    hostEmail: input.hostEmail,
+    endedAt: closed.endedAt ?? meeting.ended_at ?? endedAt,
+    startedAt: closed.startedAt ?? meeting.started_at ?? firstSpokenAt,
+    report: { summary: normalizeNoteText(analysis.summary), decisions: normalizeNoteList(analysis.decisions) },
+  });
 
   return {
     kind: "written",

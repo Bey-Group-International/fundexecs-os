@@ -21,6 +21,10 @@ interface Harness {
   deletes: { table: string; id: unknown }[];
   removed: string[][];
   removeFails?: boolean;
+  /** Reads of the recordings table answer with an error, as supabase-js does, rather than throwing. */
+  readFails?: boolean;
+  /** Writes to the recordings and chunk tables answer with an error. */
+  writeFails?: boolean;
   /** The bucket root refuses to list. */
   listFails?: boolean;
   /**
@@ -62,8 +66,12 @@ function client(h: Harness) {
       in: (col: string, vals: unknown[]) => { filters[col] = vals; return chain; },
       update: (p: Row) => { mode = "update"; patch = p; return chain; },
       delete: () => { mode = "delete"; return chain; },
-      limit: () => Promise.resolve({ data: nextRows(h, table) }),
-      then: (resolve: (v: { data: Row[] }) => unknown) => {
+      limit: () => Promise.resolve(
+        h.readFails && table === "live_meeting_recordings"
+          ? { data: null, error: { message: "read failed" } }
+          : { data: nextRows(h, table) },
+      ),
+      then: (resolve: (v: { data: Row[]; error?: { message: string } }) => unknown) => {
         if (mode === "update") h.updates.push({ table, patch, id: filters.id });
         if (mode === "delete") h.deletes.push({ table, id: filters.recording_id ?? filters.id });
         // Only what was asked about comes back, so a batched existence check
@@ -75,6 +83,7 @@ function client(h: Harness) {
           return Promise.resolve(resolve({ data }));
         }
         const data = mode === "select" ? nextRows(h, table) : [];
+        if (mode !== "select" && h.writeFails) return Promise.resolve(resolve({ data, error: { message: "write failed" } }));
         return Promise.resolve(resolve({ data }));
       },
     };
@@ -178,6 +187,41 @@ describe("expiry", () => {
     // Crucially it did NOT mark the row deleted: the bytes are still there and
     // still being paid for, and next hour's sweep must try again.
     expect(h.updates.find((u) => u.patch.deleted_at)).toBeUndefined();
+  });
+});
+
+describe("a database that errors instead of throwing", () => {
+  // supabase-js answers a failed query with `{ error }`. None of these results
+  // were read, so a sweep that could not look, or could not write, reported a
+  // clean run, and dropped the chunk index of a recording it had not marked.
+  it("counts a failed read of the expired recordings, rather than reporting nothing to do", async () => {
+    const h = harness({ expired: [{ id: "r1", meeting_id: "m1" }] });
+    h.readFails = true;
+    jest.spyOn(console, "error").mockImplementation(() => {});
+    const stats = await runRecordingSweep(client(h), NOW);
+    // One for the expired read and one for the unfinished read, both on that table.
+    expect(stats.errors).toBe(2);
+    expect(stats.expired).toBe(0);
+  });
+
+  it("does not drop the index when the row could not be marked deleted", async () => {
+    const h = harness({ expired: [{ id: "r1", meeting_id: "m1" }] });
+    h.writeFails = true;
+    jest.spyOn(console, "error").mockImplementation(() => {});
+    const stats = await runRecordingSweep(client(h), NOW);
+    expect(stats.errors).toBe(1);
+    expect(stats.expired).toBe(0);
+    // Still indexed, so next hour finds the row again and finishes the job.
+    expect(h.deletes.find((d) => d.table === "live_meeting_recording_chunks")).toBeUndefined();
+  });
+
+  it("does not count an unfinished recording as closed when the close failed", async () => {
+    const h = harness({ stale: [{ id: "r2", started_at: new Date(NOW.getTime() - ABANDON_AFTER_MS - 1000).toISOString() }] });
+    h.writeFails = true;
+    jest.spyOn(console, "error").mockImplementation(() => {});
+    const stats = await runRecordingSweep(client(h), NOW);
+    expect(stats.abandoned).toBe(0);
+    expect(stats.errors).toBe(1);
   });
 });
 

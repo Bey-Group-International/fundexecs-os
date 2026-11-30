@@ -34,8 +34,11 @@ import { useRecording } from "@/lib/meetings/use-recording";
 interface Update { table: string; id: string; patch: Record<string, unknown> }
 
 /** A Supabase stand-in that records what was written and can be made to fail. */
-function fakeClient(opts: { startedAt?: string } = {}) {
+function fakeClient(opts: { startedAt?: string; userId?: string | null; sessionThrows?: boolean } = {}) {
   const updates: Update[] = [];
+  const inserts: Array<Record<string, unknown>> = [];
+  /** How many of the row-closing updates answer with an error, the way supabase-js does. */
+  let closeErrors = 0;
   let nextId = 0;
   let insertFails = false;
   /** Resolvers for uploads held open, so a test can decide when a part lands. */
@@ -48,9 +51,16 @@ function fakeClient(opts: { startedAt?: string } = {}) {
   let stumbleUploads = false;
 
   const client = {
+    auth: {
+      getSession: async () => {
+        if (opts.sessionThrows) throw new Error("no session");
+        return { data: { session: opts.userId === null ? null : { user: { id: opts.userId ?? "u-host" } } } };
+      },
+    },
     from(table: string) {
       return {
-        insert() {
+        insert(row: Record<string, unknown>) {
+          inserts.push(row);
           return {
             select() {
               return {
@@ -66,6 +76,10 @@ function fakeClient(opts: { startedAt?: string } = {}) {
           return {
             eq: async (_col: string, id: string) => {
               updates.push({ table, id, patch });
+              if ("status" in patch && closeErrors > 0) {
+                closeErrors -= 1;
+                return { error: { message: "connection reset" } };
+              }
               return { error: null };
             },
           };
@@ -90,6 +104,8 @@ function fakeClient(opts: { startedAt?: string } = {}) {
   return {
     client,
     updates,
+    inserts,
+    failCloses: (n: number) => { closeErrors = n; },
     failNextInsert: () => { insertFails = true; },
     holdUploads: () => { holdUploads = true; },
     refuseUploads: () => { refuseUploads = true; },
@@ -410,5 +426,57 @@ describe("a part that cannot be uploaded", () => {
     online.mockRestore();
     expect((await outbox.all()).length).toBe(1);
     expect(result.current.uploads).toEqual({ pending: 0, saved: 1 });
+  });
+});
+
+describe("what the row says about who recorded, and what it was recorded as", () => {
+  it("records who pressed Record, not only the name they go by", async () => {
+    const sb = fakeClient({ userId: "u-host" });
+    const { result } = setup(sb);
+    await act(async () => { await result.current.start(); });
+    expect(sb.inserts[0]).toMatchObject({ started_by: "u-host", started_by_name: "Host" });
+  });
+
+  it("still starts when the session cannot be read, with the name alone", async () => {
+    for (const opts of [{ sessionThrows: true }, { userId: null }]) {
+      const sb = fakeClient(opts);
+      const { result } = setup(sb);
+      await act(async () => { await result.current.start(); });
+      expect(sb.inserts[0].started_by).toBeNull();
+      expect(sb.inserts[0].started_by_name).toBe("Host");
+      expect(result.current.state).toBe("recording");
+    }
+  });
+
+  it("writes the container again when the row is closed, so a failed early update cannot stick", async () => {
+    const sb = fakeClient();
+    const { result } = setup(sb);
+    await act(async () => { await result.current.start(); });
+    act(() => { composer!.handlers.onStopped("stopped"); });
+    await flush();
+    expect(sb.updates.find((u) => u.patch.status === "complete")!.patch.mime_type).toBe("video/webm");
+  });
+
+  it("closes the row on a second try when the first answers with an error", async () => {
+    const sb = fakeClient();
+    sb.failCloses(1);
+    const { result } = setup(sb);
+    await act(async () => { await result.current.start(); });
+    act(() => { composer!.handlers.onStopped("stopped"); });
+    await flush();
+    await flush();
+    expect(sb.updates.filter((u) => u.patch.status === "complete")).toHaveLength(2);
+  });
+
+  it("says so when it cannot close the row at all, rather than staying silent", async () => {
+    const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+    const sb = fakeClient();
+    sb.failCloses(2);
+    const { result } = setup(sb);
+    await act(async () => { await result.current.start(); });
+    act(() => { composer!.handlers.onStopped("stopped"); });
+    await flush();
+    await flush();
+    expect(warn).toHaveBeenCalledWith("[recording] could not close the recording row", "connection reset");
   });
 });

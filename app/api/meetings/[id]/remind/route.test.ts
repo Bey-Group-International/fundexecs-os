@@ -29,6 +29,7 @@ function meetingRow(over: Record<string, unknown> = {}) {
     id: "m1",
     title: "Q3 LP update",
     status: "waiting",
+    host_id: "u1",
     scheduled_at: FUTURE,
     timezone: "America/New_York",
     duration_minutes: 30,
@@ -107,6 +108,16 @@ beforeEach(() => {
 });
 
 describe("POST /api/meetings/[id]/remind", () => {
+  it("refuses an organisation member who is not the host, and sends nothing", async () => {
+    mockDb(meetingRow({ host_id: "someone-else" }));
+    const res = await POST(req(), { params });
+    expect(res.status).toBe(403);
+    expect(sendEmailMock).not.toHaveBeenCalled();
+    expect(mailboxMock).not.toHaveBeenCalled();
+    // No cooldown claim either: a refusal must not lock the real host out.
+    expect(updates).toHaveLength(0);
+  });
+
   it("emails every attendee and reports the count", async () => {
     mockDb(meetingRow({ attendees: [{ email: "ada@example.com" }, { email: "bo@example.com" }] }));
     const res = await POST(req(), { params });
