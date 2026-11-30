@@ -102,7 +102,7 @@ export interface StaleMeetingSweepStats {
 }
 
 const SELECT =
-  "id, title, host_id, organization_id, deal_id, attendees, status, started_at, ended_at, scheduled_at, created_at";
+  "id, room_code, title, host_id, organization_id, deal_id, attendees, status, started_at, ended_at, scheduled_at, created_at";
 
 type Candidate = ReportableMeeting & { scheduled_at: string | null; created_at: string };
 

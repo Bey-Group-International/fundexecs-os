@@ -15,7 +15,7 @@ import { mailboxFor } from "@/lib/meetings/mailbox.server";
 import { mailboxProblemMessage } from "@/lib/meetings/mailbox";
 import { normalizeNoteList, normalizeNoteText } from "@/lib/meetings/live-notes";
 import { cleanNudgeDays, cleanSendAt, itemsFor, withPersonalItems } from "@/lib/meetings/follow-up-loop";
-import { recordSends } from "@/lib/meetings/follow-up-sends.server";
+import { recentlyHandled, recordSends } from "@/lib/meetings/follow-up-sends.server";
 import {
   deliveryOutcome,
   everyoneReached,
@@ -142,7 +142,7 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
     present,
     senderEmail: auth.ctx.email,
   });
-  const recipients = only ? audience.recipients.filter((r) => only.has(r.email.toLowerCase())) : audience.recipients;
+  let recipients = only ? audience.recipients.filter((r) => only.has(r.email.toLowerCase())) : audience.recipients;
   if (recipients.length === 0 && only) {
     return NextResponse.json({ error: "None of those people are on this meeting." }, { status: 409 });
   }
@@ -185,6 +185,30 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
   // an immediate send; nothing reaches anybody until it is approved.
   const mandate = await getActiveMandate(supabase, auth.ctx.orgId);
   const gated = gateDecision("send_reply", mandate, undefined, { platformAdmin: isPlatformAdmin(auth.ctx) }).requiresApproval;
+
+  // Nobody is emailed twice for one press. A double click, a second tab, or
+  // "schedule" then "send now" all arrive here as the same people within moments
+  // of a row already written for them, and each of those used to send again to
+  // an external inbox. Only the sends that record rows can be checked this way;
+  // the approval route has its own thread-level hold.
+  let alreadyHandled = 0;
+  if (!gated && hasSupabaseServiceEnv()) {
+    const handled = await recentlyHandled(createServiceClient(), id);
+    if (handled.size > 0) {
+      const fresh = recipients.filter((r) => !handled.has(r.email.trim().toLowerCase()));
+      alreadyHandled = recipients.length - fresh.length;
+      if (fresh.length === 0) {
+        return NextResponse.json(
+          {
+            error: "That follow-up was just sent, or is already scheduled, for everyone. Check the delivery list below.",
+            duplicate: true,
+          },
+          { status: 409 },
+        );
+      }
+      recipients = fresh;
+    }
+  }
 
   // Later: one scheduled row per recipient, sent by the hourly sweep from the
   // host's mailbox. Not for a firm whose sends wait on approval — a scheduled
@@ -348,7 +372,7 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
   // Whether the meeting can honestly be called followed up: everybody who was
   // in it heard from the host. Computed once, and used for both the badge and
   // what the panel says, so the two cannot disagree.
-  const complete = everyoneReached(audience, sent);
+  const complete = everyoneReached(audience, sent + alreadyHandled);
   if (sent === 0) {
     console.error("[/api/meetings/:id/follow-up] every send failed", { meetingId: logId(id) });
     return NextResponse.json(

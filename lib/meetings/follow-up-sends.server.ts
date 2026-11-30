@@ -24,6 +24,47 @@ export interface NewSend {
   nudgeAfterDays?: number | null;
 }
 
+/**
+ * How long a send or schedule counts as "just now" for the duplicate guard.
+ *
+ * Long enough to cover a double click, a second tab and a retry after a slow
+ * response; short enough that deliberately sending again later is never blocked.
+ */
+export const DUPLICATE_WINDOW_MS = 120_000;
+
+/**
+ * Addresses this meeting's follow-up has just been sent or scheduled to.
+ *
+ * There is no idempotency key and no unique index to lean on, and the table
+ * cannot be changed until the migration history is repaired, so the guard is a
+ * read of what was written moments ago. A double click, a second tab, or
+ * "schedule" followed by "send now" all arrive as the same people in the same
+ * two minutes, and each of them used to email the recipient again. Failed and
+ * cancelled rows do not count: a retry after a failure is exactly what must go.
+ *
+ * Fails OPEN. This is a safety net, never a gate: if the read errors, the send
+ * proceeds as it always has. It narrows the window to the length of one
+ * request rather than closing it; only a unique key would do that.
+ */
+export async function recentlyHandled(
+  db: Db,
+  meetingId: string,
+  now: number = Date.now(),
+): Promise<Set<string>> {
+  try {
+    const { data, error } = await db
+      .from("live_meeting_followup_sends")
+      .select("email")
+      .eq("meeting_id", meetingId)
+      .in("status", ["sent", "scheduled"])
+      .gte("created_at", new Date(now - DUPLICATE_WINDOW_MS).toISOString());
+    if (error || !Array.isArray(data)) return new Set();
+    return new Set((data as Array<{ email?: string | null }>).map((r) => String(r.email ?? "").trim().toLowerCase()).filter(Boolean));
+  } catch {
+    return new Set();
+  }
+}
+
 /** Write one row per recipient. Returns how many were written (0 when the table is missing). */
 export async function recordSends(
   db: Db,
@@ -69,14 +110,19 @@ export async function repliesSince(db: Db, meetingId: string, sentAt: Map<string
   const out = new Map<string, string>();
   if (!sentAt.size) return out;
   try {
+    // The lowercase column, as the draft route and the inbox report read it:
+    // providers store the address in whatever case the sender typed, and the
+    // keys here are lowercased, so matching the raw column missed any thread
+    // whose address had a capital in it and the person was nudged after replying.
     const { data: threads } = await db
       .from("inbox_threads")
-      .select("id, counterparty_email")
+      .select("id, counterparty_email, counterparty_email_lower")
       .eq("meeting_id", meetingId)
-      .in("counterparty_email", [...sentAt.keys()]);
+      .in("counterparty_email_lower", [...sentAt.keys()]);
     const byThread = new Map<string, string>();
-    for (const t of (threads ?? []) as Array<{ id: string; counterparty_email: string | null }>) {
-      if (t.counterparty_email) byThread.set(t.id, t.counterparty_email.toLowerCase());
+    for (const t of (threads ?? []) as Array<{ id: string; counterparty_email: string | null; counterparty_email_lower: string | null }>) {
+      const address = t.counterparty_email_lower ?? t.counterparty_email;
+      if (address) byThread.set(t.id, address.toLowerCase());
     }
     if (!byThread.size) return out;
     const { data: messages } = await db

@@ -40,7 +40,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
     const { data, error } = await supabase
       .from("live_meetings")
       .select(
-        "id, title, status, scheduled_at, timezone, duration_minutes, is_draft, deleted_at, attendees, room_code, meeting_url, last_reminder_sent_at",
+        "id, title, status, host_id, scheduled_at, timezone, duration_minutes, is_draft, deleted_at, attendees, room_code, meeting_url, last_reminder_sent_at",
       )
       .eq("id", id)
       .eq("organization_id", auth.ctx.orgId)
@@ -48,6 +48,15 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
 
     if (error) throw new Error(error.message);
     if (!data) return NextResponse.json({ error: "Meeting not found" }, { status: 404 });
+
+    // The route's own comment says this is the host's button, and everything
+    // below sends from the CALLER's mailbox to the meeting's external
+    // attendees. Org membership alone let any member, a viewer included, email
+    // an LP from their own address on a meeting that was not theirs. Every other
+    // follow-up route already asks this (requireMeetingHost).
+    if ((data as { host_id?: string | null }).host_id !== auth.ctx.userId) {
+      return NextResponse.json({ error: "Only the meeting host can send a reminder." }, { status: 403 });
+    }
 
     const meeting = data as unknown as RemindableMeeting & {
       id: string;

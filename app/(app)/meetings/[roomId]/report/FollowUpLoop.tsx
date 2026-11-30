@@ -406,6 +406,7 @@ export function DeliveryList({
 }) {
   const [lines, setLines] = useState<DeliveryLine[]>([]);
   const [busy, setBusy] = useState(false);
+  const [cancelNote, setCancelNote] = useState<string | null>(null);
   const callbacks = useRef({ onBookingUrl, onHostEmail });
   callbacks.current = { onBookingUrl, onHostEmail };
 
@@ -428,13 +429,27 @@ export function DeliveryList({
 
   async function cancelScheduled(ids?: string[]) {
     setBusy(true);
+    setCancelNote(null);
     try {
-      await fetch(`/api/meetings/${meetingId}/follow-up/cancel`, {
+      const asked = ids ? ids.length : lines.filter((l) => l.state === "scheduled").length;
+      const res = await fetch(`/api/meetings/${meetingId}/follow-up/cancel`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(ids ? { ids } : {}),
       });
+      // The answer is read rather than assumed. A cancel that failed used to look
+      // exactly like one that worked, and a send already on its way cannot be
+      // stopped: either way the host is told, not left to find out from the inbox.
+      if (!res.ok) {
+        setCancelNote("Couldn't cancel the scheduled follow-up. Try again.");
+      } else {
+        const json = (await res.json().catch(() => ({}))) as { cancelled?: number };
+        const left = asked - (json.cancelled ?? asked);
+        if (left > 0) setCancelNote(`${left} ${left === 1 ? "was" : "were"} already being sent and couldn't be cancelled.`);
+      }
       await load();
+    } catch {
+      setCancelNote("Couldn't cancel the scheduled follow-up. Try again.");
     } finally {
       setBusy(false);
     }
@@ -446,6 +461,7 @@ export function DeliveryList({
 
   return (
     <div className="flex flex-col gap-2 border-t border-[var(--line)] pt-3" aria-label="Delivery" role="region">
+      {cancelNote && <p role="status" className="text-xs text-[var(--fg-muted)]">{cancelNote}</p>}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h3 className="text-[11px] font-semibold uppercase tracking-wide text-[var(--fg-muted)]">Delivery</h3>
         <div className="flex gap-1.5">

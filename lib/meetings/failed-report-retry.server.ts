@@ -59,7 +59,7 @@ export interface FailedReportRetryStats {
 
 const MODEL = process.env.CLAUDE_MODEL ?? "claude-sonnet-4-6";
 
-const MEETING_SELECT = "id, title, host_id, organization_id, deal_id, attendees, status, started_at, ended_at, deleted_at";
+const MEETING_SELECT = "id, room_code, title, host_id, organization_id, deal_id, attendees, status, started_at, ended_at, scheduled_at, deleted_at";
 
 /** The Anthropic API's answer when the account has no credit left. */
 export function isBillingRefusal(err: unknown): boolean {

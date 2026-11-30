@@ -194,4 +194,28 @@ describe("followUpQueue", () => {
     expect(q.scheduled).toEqual([expect.objectContaining({ count: 1, at: "2026-11-11T09:00:00Z" })]);
     expect(q.overdue.map((t) => [t.title, t.daysLate])).toEqual([["Send model", 2]]);
   });
+
+  it("lists a meeting with sends scheduled once, as scheduled, not also as not sent", () => {
+    // Scheduling never moves followup_status off "draft", so "a" would otherwise
+    // be both "not sent" and "scheduled".
+    const q = followUpQueue(
+      [m("a", "draft"), m("d", null, "2026-11-08T12:00:00Z")],
+      [{ meeting_id: "a", email: "ana@x.com", name: "Ana", status: "scheduled", sent_at: null, scheduled_for: "2026-11-11T09:00:00Z", replied_at: null, created_at: "2026-11-09T00:00:00Z" }],
+      [],
+      now,
+    );
+    expect(q.scheduled.map((x) => x.meeting.id)).toEqual(["a"]);
+    expect(q.notSent.map((x) => x.id)).toEqual(["d"]);
+  });
+
+  it("still lists a meeting as not sent once its scheduled send was cancelled", () => {
+    const q = followUpQueue(
+      [m("a", "draft")],
+      [{ meeting_id: "a", email: "ana@x.com", name: "Ana", status: "cancelled", sent_at: null, scheduled_for: "2026-11-11T09:00:00Z", replied_at: null, created_at: "2026-11-09T00:00:00Z" }],
+      [],
+      now,
+    );
+    expect(q.notSent.map((x) => x.id)).toEqual(["a"]);
+    expect(q.scheduled).toEqual([]);
+  });
 });

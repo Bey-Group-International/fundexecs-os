@@ -197,6 +197,12 @@ export async function getTeamTaskForAssignee(
 
 export interface TaskStatusUpdate {
   ok: boolean;
+  /**
+   * Whether a row was actually changed. `ok` only says the query did not fail:
+   * an update that row-level security filters down to nothing succeeds too, and
+   * used to be indistinguishable from one that worked. Absent on a failure.
+   */
+  matched?: boolean;
   /** Present when status transitioned to "completed" — signals the client to call /api/gamification/award */
   rewardSignal?: { taskId: string; hub: string | null; priority: string };
 }
@@ -225,7 +231,7 @@ export async function updateTeamTaskStatus(
       .select("hub, priority")
       .maybeSingle();
     if (error) return { ok: false };
-    const result: TaskStatusUpdate = { ok: true };
+    const result: TaskStatusUpdate = { ok: true, matched: Boolean(data) };
     if (args.status === "completed" && data) {
       result.rewardSignal = {
         taskId:   args.taskId,
