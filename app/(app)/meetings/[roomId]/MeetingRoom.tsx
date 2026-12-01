@@ -11,6 +11,7 @@ import {
 import { useRouter, useSearchParams } from "next/navigation";
 import { createClient } from "@/lib/supabase/client";
 import { handsUpLabel, raisedBy } from "@/lib/meetings/hands";
+import { memberNameFromMetadata, withMemberName } from "@/lib/meetings/member-name";
 import { useWakeLock } from "@/lib/meetings/use-wake-lock";
 import {
   REACTION_VISIBLE_MS,
@@ -2887,6 +2888,11 @@ export function MeetingRoom({ roomCode }: { roomCode: string }) {
       // struggling to connect.
       const { data: { user } } = await supabase.auth.getUser();
       if (!user) return;
+      // Whose name goes in the field. Nothing but the identity already in hand,
+      // so no round trip; and `withMemberName` leaves whatever the member has
+      // typed in the meantime alone.
+      const known = memberNameFromMetadata(user.user_metadata);
+      if (known) setDisplayName((current) => withMemberName(current, known));
       const { data: meeting } = await supabase
         .from("live_meetings").select("host_id").eq("room_code", roomCode).maybeSingle();
       const m = meeting as { host_id: string } | null;

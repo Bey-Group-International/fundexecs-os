@@ -591,13 +591,15 @@ describe("dilateCoverage", () => {
 
   it("grows upward and not downward", () => {
     // The bleed and the headwear are the same mechanism pointed two ways. Up is
-    // where a cap, a headwrap or a helmet sits; down is the desk.
-    const w = 9, h = 9;
+    // where a cap, a headwrap or a helmet sits; down is the desk. A head-wide
+    // block rather than one cell: growth a column wide is a comb tooth, which
+    // is taken out on purpose -- see "removes comb teeth" below.
+    const w = 21, h = 9;
     const g = gridOf(w, h);
-    g[4 * w + 4] = 255;
+    for (let x = 6; x <= 14; x++) g[4 * w + x] = 255;
     dilateCoverage(g, w, h, { up: 3, down: 0, side: 0 });
-    expect(g[2 * w + 4]).toBeGreaterThan(0);
-    expect(g[6 * w + 4]).toBe(0);
+    expect(g[2 * w + 10]).toBeGreaterThan(0);
+    expect(g[6 * w + 10]).toBe(0);
   });
 
   it("reaches further up than sideways for the real radii", () => {
@@ -637,6 +639,81 @@ describe("dilateCoverage", () => {
     const g = gridOf(4, 4); g[5] = 255;
     expect([...dilateCoverage(Uint8ClampedArray.from(g), 4, 4, evenly(0))]).toEqual([...g]);
     expect([...dilateCoverage(Uint8ClampedArray.from(g), 9, 9, evenly(2))]).toEqual([...g]);
+  });
+
+  describe("removes comb teeth along a top edge", () => {
+    // A person's shoulder is the top of a block of full coverage. Above it the
+    // model is unsure by a few cells, and unsure by a different amount in each
+    // column. Growth is capped by each pixel's own uncertainty, so without the
+    // cleanup every column reaches a different height and the edge grows teeth.
+    const w = 48, h = 24, edge = 14;
+    const person = () => {
+      const g = gridOf(w, h);
+      for (let y = edge; y < h; y++) for (let x = 4; x < w - 4; x++) g[y * w + x] = 255;
+      return g;
+    };
+    const run = (g: Uint8ClampedArray) => {
+      const ceiling = dilateCeiling(new Uint8ClampedArray(g.length), g);
+      dilateCoverage(g, w, h, { up: 6, down: 0, side: 0 }, ceiling);
+      return g;
+    };
+    const rowAbove = (g: Uint8ClampedArray, y: number) => Array.from({ length: w }, (_, x) => g[y * w + x]);
+
+    it("does not let one- and two-cell-wide columns stand taller than their neighbours", () => {
+      const g = person();
+      // Pairs of unsure columns, four apart: the comb.
+      for (let y = edge - 3; y < edge; y++) {
+        for (let x = 8; x < w - 8; x++) if (x % 4 < 2) g[y * w + x] = 70;
+      }
+      const raw = Uint8ClampedArray.from(g);
+      run(g);
+      for (let y = edge - 3; y < edge; y++) {
+        for (let x = 0; x < w; x++) {
+          // Exactly what the model gave: growth added nothing in a column that narrow.
+          expect(g[y * w + x]).toBe(raw[y * w + x]);
+        }
+      }
+    });
+
+    it("keeps growth that is wide, which is what headwear is", () => {
+      const g = person();
+      for (let y = edge - 3; y < edge; y++) {
+        for (let x = 12; x < w - 12; x++) g[y * w + x] = 70;
+      }
+      run(g);
+      // The ceiling doubles what the model gave, and the sweep has plenty to
+      // offer, so the middle of the band reaches the ceiling.
+      expect(g[(edge - 2) * w + 24]).toBe(140);
+    });
+
+    it("never hands back less than the model gave, or more than the ceiling allows", () => {
+      const g = person();
+      for (let y = edge - 4; y < edge; y++) {
+        for (let x = 6; x < w - 6; x++) g[y * w + x] = ((x * 37 + y * 11) % 9) * 9;
+      }
+      const raw = Uint8ClampedArray.from(g);
+      const ceiling = dilateCeiling(new Uint8ClampedArray(g.length), g);
+      dilateCoverage(g, w, h, { up: 6, down: 0, side: 0 }, ceiling);
+      for (let i = 0; i < g.length; i++) {
+        expect(g[i]).toBeGreaterThanOrEqual(raw[i]);
+        expect(g[i]).toBeLessThanOrEqual(Math.max(raw[i], ceiling[i]));
+      }
+    });
+
+    it("does not eat growth that runs off the side of the frame", () => {
+      const g = gridOf(w, h);
+      for (let y = edge; y < h; y++) for (let x = 0; x < w; x++) g[y * w + x] = 255;
+      for (let y = edge - 3; y < edge; y++) for (let x = 0; x < 6; x++) g[y * w + x] = 70;
+      run(g);
+      expect(g[(edge - 2) * w + 0]).toBe(140);
+    });
+
+    it("leaves the rows that grew nothing alone", () => {
+      const g = person();
+      const before = rowAbove(g, 2);
+      run(g);
+      expect(rowAbove(g, 2)).toEqual(before);
+    });
   });
 });
 
