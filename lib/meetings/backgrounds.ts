@@ -1551,6 +1551,7 @@ export function dilateCoverage(
   height: number,
   radii: DilateRadii,
   ceiling?: Uint8ClampedArray | null,
+  scratch?: DilateScratch | null,
 ): Uint8ClampedArray {
   if (!(width > 0) || !(height > 0)) return coverage;
   if (coverage.length < width * height) return coverage;
@@ -1580,7 +1581,14 @@ export function dilateCoverage(
 
   // Upward means toward y = 0, so the sweep that carries coverage up the image
   // runs from the bottom row to the top.
+  //
+  // What the picture looked like before this grew is kept, because the growth
+  // is judged as a layer of its own afterwards -- see `removeGrowthTeeth`.
+  let base: Uint8ClampedArray | null = null;
   if (up > 0) {
+    const n = width * height;
+    base = scratch && scratch.base.length >= n ? scratch.base : new Uint8ClampedArray(n);
+    base.set(coverage.subarray(0, n));
     const falloff = 255 / up;
     for (let x = 0; x < width; x++) {
       let m = 0;
@@ -1611,7 +1619,109 @@ export function dilateCoverage(
     }
   }
 
+  // After the ceiling, never before it. Each column is swept on its own, and the
+  // ceiling is each pixel's own uncertainty doubled, so the height a column
+  // reaches is decided by how unsure the model happened to be in THAT column.
+  // Along any top edge that is not perfectly flat -- a shoulder, a raised arm, a
+  // hat brim -- neighbouring columns disagree by a cell or two, and the picture
+  // gets a comb: thin bright teeth of the real room standing up out of the edge.
+  if (base) removeGrowthTeeth(coverage, base, width, height, scratch);
+
   return coverage;
+}
+
+/**
+ * How narrow upward growth may be before it counts as a tooth, in grid cells on
+ * each side: a window of `2 * GROWTH_TOOTH_REACH + 1`, so anything up to
+ * `2 * GROWTH_TOOTH_REACH` cells wide goes.
+ *
+ * Headwear is the reason growth exists and it is wide -- a cap, a wrap or a
+ * helmet spans most of a head, tens of cells -- so nothing it needs is this
+ * narrow. A comb tooth is a column or two.
+ */
+export const GROWTH_TOOTH_REACH = 2;
+
+/** Buffers `dilateCoverage` needs, allocated once per grid rather than once per frame. */
+export interface DilateScratch {
+  /** The coverage before the upward growth. */
+  base: Uint8ClampedArray;
+  /** One row of growth, then that row eroded. */
+  rowA: Uint8Array;
+  rowB: Uint8Array;
+}
+
+export function createDilateScratch(width: number, height: number): DilateScratch {
+  const w = Math.max(1, Math.floor(width));
+  const h = Math.max(1, Math.floor(height));
+  return { base: new Uint8ClampedArray(w * h), rowA: new Uint8Array(w), rowB: new Uint8Array(w) };
+}
+
+/**
+ * Take the narrow spikes out of the upward growth, leaving the wide part.
+ *
+ * The growth is what the sweep and the ceiling added on top of `base`, and it is
+ * opened along each row: eroded by the window, then dilated by it. An opening
+ * deletes whatever is narrower than its window and keeps what is wider, and it
+ * can only ever lower the growth -- so the ceiling, applied before this, still
+ * holds, and nothing here can invent coverage.
+ *
+ * Only growth is touched. The model's own coverage is `base` and goes back
+ * exactly as it was, so a lock of hair or a thin strap the model found stays.
+ * A cell the ceiling capped below `base` is left where it is.
+ *
+ * Rows with no growth are skipped, which is almost all of them: growth lives in
+ * a thin band above the top edge of whoever is in the frame.
+ */
+function removeGrowthTeeth(
+  coverage: Uint8ClampedArray,
+  base: Uint8ClampedArray,
+  width: number,
+  height: number,
+  scratch?: DilateScratch | null,
+): void {
+  const reach = GROWTH_TOOTH_REACH;
+  const grown = scratch && scratch.rowA.length >= width ? scratch.rowA : new Uint8Array(width);
+  const eroded = scratch && scratch.rowB.length >= width ? scratch.rowB : new Uint8Array(width);
+
+  for (let y = 0; y < height; y++) {
+    const row = y * width;
+    let any = false;
+    for (let x = 0; x < width; x++) {
+      const d = coverage[row + x] - base[row + x];
+      const g = d > 0 ? d : 0;
+      grown[x] = g;
+      if (g > 0) any = true;
+    }
+    if (!any) continue;
+
+    // Erode: the least growth anywhere in the window. A window cut short by the
+    // edge of the frame is measured over what is there, so growth that runs off
+    // the side is not mistaken for a tooth.
+    for (let x = 0; x < width; x++) {
+      const lo = x - reach < 0 ? 0 : x - reach;
+      const hi = x + reach >= width ? width - 1 : x + reach;
+      let m = 255;
+      for (let k = lo; k <= hi; k++) {
+        const v = grown[k];
+        if (v < m) m = v;
+        if (m === 0) break;
+      }
+      eroded[x] = m;
+    }
+
+    // Dilate: the most of what survived anywhere in the window.
+    for (let x = 0; x < width; x++) {
+      if (grown[x] === 0) continue;
+      const lo = x - reach < 0 ? 0 : x - reach;
+      const hi = x + reach >= width ? width - 1 : x + reach;
+      let m = 0;
+      for (let k = lo; k <= hi; k++) {
+        const v = eroded[k];
+        if (v > m) m = v;
+      }
+      coverage[row + x] = base[row + x] + (m < grown[x] ? m : grown[x]);
+    }
+  }
 }
 
 // ── Native templates ─────────────────────────────────────────────────────────

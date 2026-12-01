@@ -46,6 +46,8 @@ import {
   lumaOf,
   dilateCeiling,
   dilateCoverage,
+  createDilateScratch,
+  type DilateScratch,
   maskDilatePx,
   maskFeatherPx,
   maskGapSpanPx,
@@ -211,6 +213,8 @@ export class MaskCompositor {
   private maskTarget: Uint8ClampedArray | null = null;
   /** What growth may claim, rebuilt from each frame's own coverage. */
   private dilateLimit: Uint8ClampedArray | null = null;
+  /** What the upward growth keeps between its sweep and its cleanup. */
+  private dilateScratch: DilateScratch | null = null;
   /** The smoothed mask with its ramp tightened -- never the history itself. */
   private maskEdge: Uint8ClampedArray | null = null;
 
@@ -575,7 +579,10 @@ export class MaskCompositor {
       }
       limit = dilateCeiling(this.dilateLimit, target);
     }
-    dilateCoverage(target, grid.width, grid.height, this.dilateRadii, limit);
+    if (!this.dilateScratch || this.dilateScratch.base.length !== target.length) {
+      this.dilateScratch = createDilateScratch(grid.width, grid.height);
+    }
+    dilateCoverage(target, grid.width, grid.height, this.dilateRadii, limit, this.dilateScratch);
 
     // No three-frame median here any more. It removed a one-frame excursion at
     // the price of a frame of latency on EVERY change -- which is the difference
@@ -738,6 +745,7 @@ export class MaskCompositor {
     this.lumaFresh = false;
     this.maskTarget = null;
     this.dilateLimit = null;
+    this.dilateScratch = null;
     this.maskEdge = null;
     this.structure = null;
     this.maskSmooth = null;
@@ -796,6 +804,7 @@ export class MaskCompositor {
     this.previousLuma = null;
     this.lumaFresh = false;
     this.dilateLimit = null;
+    this.dilateScratch = null;
     this.maskEdge = null;
     this.structure = null;
     this.maskSmooth = null;
