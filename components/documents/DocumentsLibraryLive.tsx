@@ -14,7 +14,6 @@ import { scoreDocument } from "@/lib/document-quality";
 import { listRooms, publishedRoomsByDocument } from "@/lib/data-rooms.server";
 import { ModuleHeader } from "@/components/build/DraftWithEarn";
 import { SectionHighlighter } from "@/components/build/SectionHighlighter";
-import { WorkspaceDocumentListLive } from "@/components/workspace/WorkspaceDocumentListLive";
 import { documentKindLabel, formatBytes, isUploadedFile } from "@/lib/document-files";
 // Shared with Create so the two panes cannot disagree about what Earn can draft.
 import { AI_DRAFTABLE_SECTIONS } from "@/lib/document-create";
@@ -173,18 +172,6 @@ export async function DocumentsLibraryLive() {
         canWrite={canWriteOrg(ctx.role)}
         allowance={allowance}
       />
-
-      {/* The knowledge-workspace view of the same library — recency and shape
-          rather than filing. It used to sit on top of the data room; it belongs
-          with the documents it lists. */}
-      {total > 0 ? (
-        <section className="mt-8 border-t border-line pt-8">
-          <p className="mb-4 font-mono text-[11px] uppercase tracking-[0.16em] text-fg-muted">
-            Knowledge Workspace
-          </p>
-          <WorkspaceDocumentListLive />
-        </section>
-      ) : null}
     </div>
   );
 }
