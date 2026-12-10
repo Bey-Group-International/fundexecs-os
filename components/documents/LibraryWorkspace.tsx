@@ -77,7 +77,11 @@ export function LibraryWorkspace({
   const [query, setQuery] = useState("");
   const [section, setSection] = useState<string | null>(null);
   const [onlyEmpty, setOnlyEmpty] = useState(false);
-  const [sort, setSort] = useState<SortKey>("section");
+  const [sort, setSort] = useState<SortKey>("updated");
+  const [status, setStatus] = useState<string | null>(null);
+  const [sharing, setSharing] = useState<"shared" | "private" | null>(null);
+  const [kind, setKind] = useState<string | null>(null);
+  const [showEmptySections, setShowEmptySections] = useState(false);
   const [linking, setLinking] = useState(false);
   const [pending, startTransition] = useTransition();
 
@@ -117,6 +121,10 @@ export function LibraryWorkspace({
     const filtered = allDocs.filter((d) => {
       if (section && d.section !== section) return false;
       if (onlyEmpty && !isEmpty(d)) return false;
+      if (status && d.status !== status) return false;
+      if (kind && d.kind !== kind) return false;
+      if (sharing === "shared" && d.roomIds.length === 0) return false;
+      if (sharing === "private" && d.roomIds.length > 0) return false;
       if (!q) return true;
       return (
         d.name.toLowerCase().includes(q) ||
@@ -133,9 +141,15 @@ export function LibraryWorkspace({
       size: (a, b) => (b.sizeBytes ?? -1) - (a.sizeBytes ?? -1),
     };
     return [...filtered].sort(by[sort]);
-  }, [allDocs, query, section, onlyEmpty, sort, sectionOrder, sectionLabel]);
+  }, [allDocs, query, section, onlyEmpty, status, kind, sharing, sort, sectionOrder, sectionLabel]);
 
-  const filtering = Boolean(query.trim()) || section !== null || onlyEmpty;
+  const filtering =
+    Boolean(query.trim()) || section !== null || onlyEmpty || status !== null || kind !== null || sharing !== null;
+  const kinds = useMemo(() => Array.from(new Set(allDocs.map((d) => d.kind))).sort(), [allDocs]);
+  const hiddenSections = sections.filter((s) => s.docs.length === 0 && section !== s.key).length;
+  const visibleSections = showEmptySections
+    ? sections
+    : sections.filter((s) => s.docs.length > 0 || section === s.key);
   const current = section ? sections.find((s) => s.key === section) ?? null : null;
   // With no section chosen, new material lands in the catch-all rather than
   // silently in whichever section happened to be first.
@@ -185,13 +199,21 @@ export function LibraryWorkspace({
         </Link>
       ) : null}
       {canWrite ? (
+        <details className="group/more relative">
+          <summary
+            title="More actions"
+            aria-label="More actions"
+            className="inline-flex min-h-9 cursor-pointer list-none items-center rounded-lg border border-line px-2.5 text-xs font-medium text-fg-muted transition hover:border-gold-500/40 hover:text-gold-300 [&::-webkit-details-marker]:hidden"
+          >
+            ⋯
+          </summary>
+          <div className="absolute right-0 z-50 mt-1.5 flex w-44 flex-col items-stretch gap-1.5 rounded-xl border border-line bg-surface-0 p-2 shadow-xl">
         <ReplaceFileButton
           documentId={d.id}
           section={d.section}
           hasFile={d.uploaded}
           allowance={allowance}
         />
-      ) : null}
       {d.uploaded && canWrite ? (
         <form
           action={(fd) =>
@@ -210,8 +232,11 @@ export function LibraryWorkspace({
           </button>
         </form>
       ) : null}
-      {canWrite ? <DeleteDocumentButton id={d.id} name={d.name} /> : null}
+        <DeleteDocumentButton id={d.id} name={d.name} />
           </div>
+        </details>
+      ) : null}
+    </div>
   );
 
   return (
@@ -270,7 +295,7 @@ export function LibraryWorkspace({
               className="w-full rounded-lg border border-line bg-surface-0 px-3 py-2 text-sm text-fg-primary focus:border-gold-500/60 focus:outline-none"
             >
               <option value="">All documents ({allDocs.length})</option>
-              {sections.map((s) => (
+              {sections.filter((s) => s.docs.length > 0 || section === s.key).map((s) => (
                 <option key={s.key} value={s.key}>
                   {s.label} ({s.docs.length})
                 </option>
@@ -293,7 +318,7 @@ export function LibraryWorkspace({
               <span className="shrink-0 font-mono text-[11px] text-fg-muted">{allDocs.length}</span>
             </button>
 
-            {sections.map((s) => {
+            {visibleSections.map((s) => {
               const active = section === s.key;
               const flagged = s.docs.filter(isEmpty).length;
               return (
@@ -332,6 +357,15 @@ export function LibraryWorkspace({
                 </button>
               );
             })}
+            {hiddenSections > 0 || showEmptySections ? (
+              <button
+                type="button"
+                onClick={() => setShowEmptySections((v) => !v)}
+                className="mt-1 rounded-lg px-3 py-2 text-left font-mono text-[11px] uppercase tracking-wider text-fg-muted transition hover:text-gold-300"
+              >
+                {showEmptySections ? "Hide empty sections" : `Show ${hiddenSections} empty sections`}
+              </button>
+            ) : null}
           </nav>
 
           <div className="border-t border-line px-3 py-3">
@@ -401,6 +435,39 @@ export function LibraryWorkspace({
           )}
         </div>
 
+        <div className="mb-3 flex flex-wrap items-center gap-1.5">
+          {(["draft", "review", "ready"] as const).map((st) => (
+            <FilterChip key={st} label={st} on={status === st} onClick={() => setStatus(status === st ? null : st)} />
+          ))}
+          <span className="mx-1 h-4 w-px bg-line" aria-hidden />
+          <FilterChip label="Shared" on={sharing === "shared"} onClick={() => setSharing(sharing === "shared" ? null : "shared")} />
+          <FilterChip label="Private" on={sharing === "private"} onClick={() => setSharing(sharing === "private" ? null : "private")} />
+          {kinds.length > 1 ? (
+            <>
+              <span className="mx-1 h-4 w-px bg-line" aria-hidden />
+              {kinds.map((k) => (
+                <FilterChip key={k} label={k} on={kind === k} onClick={() => setKind(kind === k ? null : k)} />
+              ))}
+            </>
+          ) : null}
+          {filtering ? (
+            <button
+              type="button"
+              onClick={() => {
+                setQuery("");
+                setSection(null);
+                setOnlyEmpty(false);
+                setStatus(null);
+                setKind(null);
+                setSharing(null);
+              }}
+              className="ml-auto font-mono text-[11px] uppercase tracking-wider text-gold-300 hover:underline"
+            >
+              Clear
+            </button>
+          ) : null}
+        </div>
+
         {linking && canWrite ? (
           <form
             action={(fd) =>
@@ -458,6 +525,9 @@ export function LibraryWorkspace({
                   setQuery("");
                   setSection(null);
                   setOnlyEmpty(false);
+                  setStatus(null);
+                  setKind(null);
+                  setSharing(null);
                 }}
                 className="mt-3 font-mono text-[11px] uppercase tracking-wider text-gold-300 hover:underline"
               >
@@ -627,5 +697,22 @@ function SortHeader({
         {active ? " ·" : ""}
       </button>
     </th>
+  );
+}
+
+function FilterChip({ label, on, onClick }: { label: string; on: boolean; onClick: () => void }) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      aria-pressed={on}
+      className={`rounded-full border px-2.5 py-1 font-mono text-[11px] uppercase tracking-wider transition ${
+        on
+          ? "border-gold-500/50 bg-gold-500/10 text-gold-300"
+          : "border-line text-fg-muted hover:border-gold-500/30 hover:text-fg-primary"
+      }`}
+    >
+      {label}
+    </button>
   );
 }
